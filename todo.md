@@ -23,7 +23,7 @@
 
 Implementation status against the spec “MoE support · delta-adapter driven · lightweight agent integration”.  
 Project theme: **efficient LLM execution and model creation under constrained resources**  
-Last updated: 2026-08-07
+Last updated: 2026-08-15
 
 ## English table of contents
 
@@ -57,7 +57,8 @@ Last updated: 2026-08-07
 | Extension / Phase 14 | Accuracy-preserving decode speed (≥3× / stretch tok/s) | **In progress** (Softmax GPU · dual-scratch · conditional Q8_0 · MoE overlap) |
 | Extension / Phase 15 | Model uninstall: purge blobs + related engine cache via CLI | **Done** |
 | Extension / Phase 16 | Arch family backend template (static plugins; MoE add-without-core-churn) | **Planned** (compile-time inventory; no dlopen hot path) |
-| Extension / Phase 17 | IDE-class coding agent (context · tools · index · safe write-back) | **Planned** (builds on Phase 7–8; constrained-RAM first) |
+| Extension / Phase 17 | Outbound HTTP guardrails (rate limit · 429 · allowlist) | **Planned** (app-level; before coding agent) |
+| Extension / Phase 18 | IDE-class coding agent (context · tools · index · safe write-back) | **Planned** (builds on Phase 7–8; constrained-RAM first) |
 
 **Available now:**  
 `lpc-llm run <model> --adapter <name>` (Hybrid LoRA),  
@@ -80,7 +81,8 @@ On MoE GGUF: `experts.pack` + Top-K expert DMA + **RAM LRU expert cache** (hybri
 **Phase 14 (in progress):** accuracy-preserving speed — Softmax GPU (large last-dim), dual-scratch ping-pong, shared gate/up ∥ router CPU, conditional fused Q8_0 downs (≥4 + microbench); success ≥3× on warm turn 2+.  
 **Phase 15 (done):** `lpc-llm rm` full uninstall — soft registry-only by default; `--purge` removes durable `blobs/` + regenerable `cache/packs/<model>/`; optional `--with-adapters` / `--cache`; `-y` skips confirm.  
 **Phase 16 (planned):** extract a **microkernel-shaped core** (packs · expert DMA · Vulkan QMatMul · adapters · session) and **compile-time family backends** (catalog + prompt + GGUF/MoE layout + forward quirks) so new MoE LLMs (Llama 4, gpt-oss, …) ship as templated modules **without** dlopen and **without** regressing accuracy or decode speed.  
-**Phase 17 (planned):** IDE-class **coding agent** on top of Phase 7–8 — richer context (docs + on-demand full files), tool loop (`read`/`grep`/`edit`/`shell`/`web_search`), better index (embeddings / delta watch), and **safe write-back**. Today `--agent` is only an adapter/expert **router**; Phase 7–8 only inject short code-map + web snippets into chat.
+**Phase 17 (planned):** in-process **HttpPolicy** for polite egress — configurable rate limits, `429`/`Retry-After` backoff, host allowlist — wrapping `pull` + knowledge search (no hybrid hot-path change; Docker not required).
+**Phase 18 (planned):** IDE-class **coding agent** on top of Phase 7–8 — richer context (docs + on-demand full files), tool loop (`read`/`grep`/`edit`/`shell`/`web_search`), better index (embeddings / delta watch), and **safe write-back**. Today `--agent` is only an adapter/expert **router**; Phase 7–8 only inject short code-map + web snippets into chat. Agent egress reuses Phase 17 policy.
 
 ---
 
@@ -105,7 +107,7 @@ How to treat the following three requirements under the theme “efficient execu
 | Auto-attach `--adapter user_profile` | **Feasible** | Reuse Phase 1 hybrid side-path. Auto-load at `run` if present (no restart = in-process attach; daemon optional) |
 | Project AST/dep graph → `map.bin` | **Feasible** | Extract AST/symbols/call edges with tree-sitter etc. Light embeddings (hash or small model) as node attrs. Keep structured index on NVMe without loading all code into RAM |
 | `io_uring` on-demand symbol fetch | **Feasible** | Same shape as layer-pack DMA. Fixed-length node records + offset table, `O_DIRECT` prefetch. Millisecond delta updates = reparse changed files → rewrite affected subgraph only |
-| `--project-map` overview context | **Conditionally feasible** | Cannot dump hundreds of thousands of lines into the prompt. Synthesize **summaries / signature lists of relevant subgraphs**. Full **IDE-class** agent loop is **Phase 17**; Phase 8 endpoint remains CLI graph RAG |
+| `--project-map` overview context | **Conditionally feasible** | Cannot dump hundreds of thousands of lines into the prompt. Synthesize **summaries / signature lists of relevant subgraphs**. Full **IDE-class** agent loop is **Phase 18**; Phase 8 endpoint remains CLI graph RAG |
 
 **Conclusion:** Phases 7 and 8 are engineerable. Phase 7 auto-train needs Phase 4 done; Phase 8 DMA fetch extends the existing io_uring stack. Put constrained-resource intermediate artifacts first; approach the ideal (fully automatic, full overview) gradually.
 
@@ -639,11 +641,70 @@ Adding each MoE LLM today still fans out across `catalog.rs`, `PromptStyle`, `Mo
 - Runtime plugin marketplaces; WASM model graphs
 - Any change that coarsens quant or reduces Top-K “to make plugins easier”
 
-### Phase 17: IDE-class coding agent (context · tools · index · safe edits) — **Planned**
+### Phase 17: Outbound HTTP guardrails (rate limit · 429 backoff · allowlist) — **Planned**
+
+External fetch is **allowed** (model `pull`, knowledge `search`), but must stay a good network citizen: configurable rate limits, honor `429` / `Retry-After`, and refuse unordered spray toward arbitrary hosts. Hybrid decode does **not** use the network; this phase only wraps existing egress paths.
+
+**Why before the coding agent:** Phase 18’s `web_search` (and any future tool egress) must inherit the same policy. Shipping the agent first would bake ungoverned `curl` into the tool loop.
+
+**Goal:** One in-process **HttpPolicy** shared by `pull` and knowledge backends (and later agent tools). Host development remains the speed canonical path; Docker is **not** required for these guardrails.
+
+**Hard constraints:**
+- Do **not** touch hybrid / Vulkan / `io_uring` hot paths.
+- Do **not** require containers for correctness; policy lives in the binary + config.
+- Fail clearly when limits / allowlist / backoff budget are exhausted (no silent hammering).
+
+**Deps:** Phase 7 (`pull` via `curl`/`wget`, knowledge search). Independent of Phase 14–16 speed/family work. **Should land before Phase 18** so coding-agent tools reuse the same client.
+
+**Design sketch:**
+```text
+pull / search / (later web_search)
+        ↓
+   HttpPolicy (allowlist · QPS · concurrency · 429/503 backoff)
+        ↓
+   system curl/wget or shared fetch helper
+```
+
+#### 17.1 Shared HttpPolicy
+
+- [ ] New module (e.g. `src/net/policy.rs` or `src/http_policy.rs`): allowlist hosts, per-host + global QPS, max concurrency, max retries
+- [ ] Config surface: `config_lpcllm` and/or env (`LPC_LLM_HTTP_*`) — documented defaults safe for public HF / DDG
+- [ ] Separate buckets for **pull** (large blob) vs **search** (small JSON) so one path cannot starve the other
+- [ ] Unit tests: allowlist reject, rate-limit delay, retry budget
+
+#### 17.2 Honor 429 / Retry-After · polite backoff
+
+- [ ] On `429` / `503`: read `Retry-After` when present; else exponential backoff with jitter and hard ceiling
+- [ ] Optional “method change”: prefer cache / skip re-fetch / widen interval after repeated 429 (pull resume already exists — document interaction)
+- [ ] Surface backoff state on stderr (count, next wait) without spamming the hot path
+- [ ] Give up with an actionable error after budget exhaustion (do not tight-loop)
+
+#### 17.3 Wire existing egress
+
+- [ ] Route [`src/pull.rs`](src/pull.rs) downloads through HttpPolicy (HEAD + GET)
+- [ ] Route [`src/knowledge/backend.rs`](src/knowledge/backend.rs) DuckDuckGo + Custom HTTP through HttpPolicy
+- [ ] Keep URL construction / response parsing unchanged except for policy gates
+- [ ] No new always-on daemon; policy is process-local
+
+#### 17.4 Docs / verification
+
+- [ ] README (EN+JA): outbound policy, defaults, how to tighten/loosen, “inference needs no net”
+- [ ] Note: Docker packaging is optional later; guardrails are app-level (see design discussion)
+- [ ] Manual smoke: forced 429 mock or documented dry-run; search + pull under low QPS
+- [ ] Mark phase **Done** when 17.1–17.3 land with tests + README
+
+#### 17.5 Out of scope
+
+- Full `--network none` / mandatory container runtime
+- Replacing hybrid I/O with networked weight fetch
+- Autonomous open-ended crawling / scanner behavior
+- Coding-agent tool loop itself (Phase 18)
+
+### Phase 18: IDE-class coding agent (context · tools · index · safe edits) — **Planned**
 
 Phase 7–8 give **chat-side RAG**: web chunks in `cache/knowledge/` and a short project-map overview (~signatures / previews). That is not yet an IDE-class loop that can **enumerate a tree, reason, search the web when needed, and apply code changes** under constrained RAM.
 
-**Gap today (what Phase 17 closes):**
+**Gap today (what Phase 18 closes):**
 | Capability | Today | Target |
 |------------|--------|--------|
 | Agent / tool loop | `--agent` = SmolLM2 **router** only (adapters / experts) | Multi-step **read → search → edit → test** tool loop |
@@ -653,7 +714,7 @@ Phase 7–8 give **chat-side RAG**: web chunks in `cache/knowledge/` and a short
 | Live index | Manual `project-map build` / `rebuild` | Delta reindex (inotify / mtime) without full rebuild |
 | Write-back | Chat text only; no apply path | Patch apply + review; destructive-op guards |
 
-**Strengths to reuse:** NVMe project-map + io_uring-style node fetch; Web → local knowledge store; hybrid low-RAM inference. Phase 17 is an **agent execution layer** on that substrate — not a second inference engine.
+**Strengths to reuse:** NVMe project-map + io_uring-style node fetch; Web → local knowledge store; hybrid low-RAM inference. Phase 18 is an **agent execution layer** on that substrate — not a second inference engine.
 
 **Goal:** Under the theme (≤16 GiB-class resident budgets, no always-on multi-GPU IDE), ship a CLI coding agent that can be trusted for multi-step repo work: fast-enough tree coverage, inference with tools, optional web, and **safe** file edits.
 
@@ -663,48 +724,48 @@ Phase 7–8 give **chat-side RAG**: web chunks in `cache/knowledge/` and a short
 - Tools run with explicit allowlists / confirmations for destructive shell and mass deletes.
 - Keep Phase 3 router mode available; coding agent is a **distinct** mode (flag or subcommand), not a silent hijack of `--agent`.
 
-**Deps:** Phase 7 knowledge + Phase 8 project-map. Prefer Phase 14 speed gate and Phase 16 family slots so the main model can grow; Phase 17 can start context/tools in parallel with 16 if needed.
+**Deps:** Phase 7 knowledge + Phase 8 project-map + **Phase 17 HttpPolicy** (for `web_search`). Prefer Phase 14 speed gate and Phase 16 family slots so the main model can grow; Phase 18 can start context/tools in parallel with 16 if needed once 17’s client exists.
 
 **Build order (resource-safe):**
 1. Context layer → 2. Tool agent → 3. Index quality → 4. Edit safety.
 
-#### 17.1 Context layer expansion
+#### 18.1 Context layer expansion
 
 - [ ] Index **docs / markdown / common configs** alongside code (extension + size caps; skip binary)
 - [ ] **On-demand full-file / chunk read** tool API backed by project root + existing map hints
 - [ ] Hard **chunk / total context budgets** (configurable; default fits hybrid ≤16 GiB sessions)
 - [ ] Wire richer retrieve into `enrich_user` / agent turns without unbounded growth
 
-#### 17.2 Tool-using coding agent
+#### 18.2 Tool-using coding agent
 
 - [ ] New mode (e.g. `run … --coding-agent` or `lpc-llm agent …`) — **not** replacing Phase 3 router `--agent`
-- [ ] Tool surface: `read` · `grep` · `edit`/`apply_patch` · `shell` · `web_search` (reuse Phase 7 backend)
+- [ ] Tool surface: `read` · `grep` · `edit`/`apply_patch` · `shell` · `web_search` (reuse Phase 7 backend **via Phase 17 HttpPolicy**)
 - [ ] Multi-step loop: model proposes tool calls → host executes → observations back → until stop / budget
 - [ ] Memory exclusivity: pause or shed router/extra residents when coding-agent + large MoE share RAM (extend Phase 3 policy)
 - [ ] Structured tool protocol (JSON or tagged blocks) with strict parse + reject malformed calls
 
-#### 17.3 Index quality
+#### 18.3 Index quality
 
 - [ ] Optional **tree-sitter** (or equivalent) extract where heuristics are weak; keep heuristic fallback
 - [ ] Optional **light embedding model** for semantic node/chunk retrieve (feature-gated; hash path remains default)
 - [ ] **Delta reindex**: mtime / inotify (Linux) rewrite affected subgraph only
 - [ ] Background `project-map` refresh job; status shows staleness
 
-#### 17.4 Edit safety
+#### 18.4 Edit safety
 
 - [ ] Patch apply with unified-diff / search-replace; dry-run + show diff before write (TTY confirm; `-y` opt-in)
 - [ ] Path allowlist (project root jail); refuse writes outside root / to `.git` unless opted in
 - [ ] Shell tool: allowlist or confirm; no unrestricted network/process by default in coding-agent policy
 - [ ] Audit log of applied edits under `cache/` (or user-configured path) for undo / review
 
-#### 17.5 Verification / docs
+#### 18.5 Verification / docs
 
 - [ ] Fixture repo smoke: read → grep → patch → re-read; web_search optional
 - [ ] Context budget unit tests (hard cap never exceeded)
 - [ ] README (EN+JA): coding-agent vs router `--agent`; tool policy; security notes
-- [ ] Mark **Done** when 17.1–17.2 land with safe write-back MVP; 17.3–17.4 may trail as checklist remainder
+- [ ] Mark **Done** when 18.1–18.2 land with safe write-back MVP; 18.3–18.4 may trail as checklist remainder
 
-#### 17.6 Out of scope (this phase)
+#### 18.6 Out of scope (this phase)
 
 - Full GUI IDE / LSP language server product
 - Unbounded “load whole monorepo into RAM”
@@ -736,7 +797,7 @@ Phase 7–8 give **chat-side RAG**: web chunks in `cache/knowledge/` and a short
 |----------|------|
 | `run … --adapter <name>` | **Implemented** |
 | `run … --agent` | **Implemented** (with `--agent-model`; Phase 3 **router** only) |
-| `run … --coding-agent` / `agent …` (tools) | **Planned** (Phase 17; distinct from router `--agent`) |
+| `run … --coding-agent` / `agent …` (tools) | **Planned** (Phase 18; distinct from router `--agent`) |
 | `run … --project-map` | **Implemented** (Phase 8; path or hash) |
 | `run … --knowledge` / `--no-user-profile` | **Implemented** (Phase 7) |
 | `adapter list` | **Implemented** |
@@ -767,7 +828,8 @@ Phase 7–8 give **chat-side RAG**: web chunks in `cache/knowledge/` and a short
 | Decode throughput (MoE + Vulkan fuse / MoE I/O) | **Done** (Phase 13; ~2×; ≥3× → Phase 14) |
 | Accuracy-preserving decode speed (≥3×) | **In progress** (Phase 14; Softmax GPU · dual-scratch · conditional Q8_0) |
 | Arch family backends (static plugins / MoE template) | **Planned** (Phase 16; compile-time inventory; no dlopen hot path) |
-| IDE-class coding agent (context · tools · index · safe edits) | **Planned** (Phase 17; on Phase 7–8 substrate) |
+| Outbound HTTP guardrails (rate limit · 429 · allowlist) | **Planned** (Phase 17; app-level; before coding agent) |
+| IDE-class coding agent (context · tools · index · safe edits) | **Planned** (Phase 18; on Phase 7–8 substrate) |
 | ΔW merge at CQE (weight rewrite) | Not adopted (side-path policy) |
 
 ---
@@ -776,14 +838,15 @@ Phase 7–8 give **chat-side RAG**: web chunks in `cache/knowledge/` and a short
 
 1. **Phase 14 (in progress)** — finish host warm turn-2 ≥3× bench; optional logits A/B; layer i∥i+1 QKV pipeline stretch
 2. **Phase 16 (planned)** — after 14 speed gate: core/family split + template; extract Gemma4 reference backend; inventory registration; regression A/B
-3. **Phase 17 (planned)** — IDE-class coding agent: context budgets + docs index → tool loop → delta index → safe write-back (parallelizable with 16 after 7–8)
-4. **Phase 13 wrap** — RSS / vs `gemma3:27b` write-up (13.1 absorbed into 14.4 docs)
-5. **Phase 6 follow-ups** — Wire real cluster launchers / CUDA backends into `job.remote` and `$LPC_LLM_CONVERT_CMD`
-6. **(Follow-on)** New MoE families via Phase 16 slots: Llama 4 / gpt-oss (separate phases once template lands)
-7. **(Optional)** Pathfinder MoE catalog `qwen3:30b-a3b`
-8. **(Optional)** In-process adapter hot-reload / mid-chat hot-swap (Phase 1 + 7.3 leftovers)
-9. **(Optional)** Packaging that ships `/etc/lpc-llm/config_lpcllm` with `install.mode = "system"`
-10. **(Optional)** Gemma vision (project-map inotify absorbed into Phase 17.3)
+3. **Phase 17 (planned)** — outbound HttpPolicy: rate limit · 429 backoff · allowlist on `pull` / knowledge (before agent tools)
+4. **Phase 18 (planned)** — IDE-class coding agent: context budgets + docs index → tool loop → delta index → safe write-back (after 17; parallelizable with 16)
+5. **Phase 13 wrap** — RSS / vs `gemma3:27b` write-up (13.1 absorbed into 14.4 docs)
+6. **Phase 6 follow-ups** — Wire real cluster launchers / CUDA backends into `job.remote` and `$LPC_LLM_CONVERT_CMD`
+7. **(Follow-on)** New MoE families via Phase 16 slots: Llama 4 / gpt-oss (separate phases once template lands)
+8. **(Optional)** Pathfinder MoE catalog `qwen3:30b-a3b`
+9. **(Optional)** In-process adapter hot-reload / mid-chat hot-swap (Phase 1 + 7.3 leftovers)
+10. **(Optional)** Packaging that ships `/etc/lpc-llm/config_lpcllm` with `install.mode = "system"`
+11. **(Optional)** Gemma vision (project-map inotify absorbed into Phase 18.3)
 
 ---
 
@@ -802,7 +865,7 @@ Phase 7–8 give **chat-side RAG**: web chunks in `cache/knowledge/` and a short
 
 仕様書「MoE 対応・差分アダプタ駆動・軽量エージェント統合」に対する実装状況。  
 プロジェクトテーマ: **限定的リソース下での LLM 効率化実行とモデル作成**  
-最終更新: 2026-08-07
+最終更新: 2026-08-15
 
 ## 日本語目次
 
@@ -836,7 +899,8 @@ Phase 7–8 give **chat-side RAG**: web chunks in `cache/knowledge/` and a short
 | 拡張 / Phase 14 | 精度維持のままデコード高速化（≥3× / ストレッチ tok/s） | **進行中**（Softmax GPU · dual-scratch · 条件付き Q8_0 · MoE 重ね） |
 | 拡張 / Phase 15 | モデル削除: blobs + 関連エンジンキャッシュを CLI で purge | **完了** |
 | 拡張 / Phase 16 | アーキテクチャ family バックエンド（静的プラグイン；MoE 追加をコア非破壊で） | **計画**（コンパイル時 inventory；ホットパスに dlopen なし） |
-| 拡張 / Phase 17 | IDE 的コーディングエージェント（文脈 · ツール · 索引 · 安全な write-back） | **計画**（Phase 7–8 の上；制約 RAM 優先） |
+| 拡張 / Phase 17 | 外部接続ガードレール（レート制限 · 429 · 許可ホスト） | **計画**（アプリ層；コーディングエージェントより前） |
+| 拡張 / Phase 18 | IDE 的コーディングエージェント（文脈 · ツール · 索引 · 安全な write-back） | **計画**（Phase 7–8 の上；制約 RAM 優先） |
 
 **いま使えるもの:**  
 `lpc-llm run <model> --adapter <name>`（Hybrid LoRA）、  
@@ -859,7 +923,8 @@ MoE GGUF では `experts.pack` + Top-K Expert DMA + **Expert RAM LRU キャッ�
 **Phase 14（進行中）:** 精度維持の高速化 — Softmax GPU（大きな last-dim）、dual-scratch ping-pong、shared gate/up ∥ router CPU、条件付き融合 Q8_0 down；成功条件は暖機後 2 通目で ≥3×。  
 **Phase 15（完了）:** `lpc-llm rm` で完全アンインストール — 既定はレジストリのみ；`--purge` で永続 `blobs/` + 再生成可 `cache/packs/<model>/`；任意で `--with-adapters` / `--cache`；`-y` で確認スキップ。  
 **Phase 16（計画）:** **コア**（packs · expert DMA · Vulkan QMatMul · adapters · session）と **コンパイル時 family バックエンド**（catalog + prompt + GGUF/MoE レイアウト + forward 差分）に分け、Llama 4 / gpt-oss 等をテンプレモジュールとして追加可能にする。**dlopen なし**。精度・デコード速度を落とさない。  
-**Phase 17（計画）:** Phase 7–8 の上に **IDE 的コーディングエージェント** — 文脈拡張（docs + オンデマンド全文）、ツールループ（`read`/`grep`/`edit`/`shell`/`web_search`）、索引品質（埋め込み / 差分監視）、**安全な write-back**。現状の `--agent` はアダプタ/Expert **ルーター**のみ；Phase 7–8 は短いコード地図と Web 断片の注入まで。
+**Phase 17（計画）:** 行儀の良い外向き用プロセス内 **HttpPolicy** — 設定可能なレート制限、`429`/`Retry-After` バックオフ、許可ホスト — `pull` + knowledge 検索を包む（hybrid ホットパス非変更；Docker 不要）。
+**Phase 18（計画）:** Phase 7–8 の上に **IDE 的コーディングエージェント** — 文脈拡張（docs + オンデマンド全文）、ツールループ（`read`/`grep`/`edit`/`shell`/`web_search`）、索引品質（埋め込み / 差分監視）、**安全な write-back**。現状の `--agent` はアダプタ/Expert **ルーター**のみ；Phase 7–8 は短いコード地図と Web 断片の注入まで。エージェント外向きは Phase 17 ポリシーを再利用。
 
 ---
 
@@ -884,7 +949,7 @@ MoE GGUF では `experts.pack` + Top-K Expert DMA + **Expert RAM LRU キャッ�
 | `--adapter user_profile` 自動アタッチ | **可能** | Phase 1 の Hybrid サイドパスを流用。`run` 開始時に存在すれば自動ロード（再起動不要はプロセス内アタッチの意味；デーモン化は任意） |
 | プロジェクト AST/依存グラフ → `map.bin` | **可能** | tree-sitter 等で AST・シンボル・呼び出し辺を抽出。軽量 Embedding（ハッシュ or 小型モデル）をノード属性として付与。全コードを RAM 展開せず NVMe 上の構造化インデックスに保持 |
 | `io_uring` オンデマンド・シンボル引出 | **可能** | 既存の層パック DMA と同型。ノード単位の固定長レコード + オフセット表を `O_DIRECT` でプレフェッチ。ミリ秒差分更新は「変更ファイルの再パース → 影響サブグラフのみ書き換え」 |
-| `--project-map` 俯瞰コンテキスト | **条件付き可能** | 「数十万行を丸ごとプロンプト」は不可。**関連部分グラフの要約・シグネチャ列**を合成する。本格的な **IDE 的**エージェントループは **Phase 17**；Phase 8 の到達点は CLI グラフ RAG |
+| `--project-map` 俯瞰コンテキスト | **条件付き可能** | 「数十万行を丸ごとプロンプト」は不可。**関連部分グラフの要約・シグネチャ列**を合成する。本格的な **IDE 的**エージェントループは **Phase 18**；Phase 8 の到達点は CLI グラフ RAG |
 
 **結論:** Phase 7・8 ともエンジニアリングとして追える。Phase 7 の自動学習は Phase 4 完了後、Phase 8 の DMA 引出は既存 io_uring 基盤の延長。いずれも「限定リソース下で完結する中間成果物」を先に置き、理想仕様（完全自動・全量俯瞰）は段階的に近づける。
 
@@ -1416,11 +1481,70 @@ Phase 13 で量子化・Top-K を変えずに暖機後 **~2×** を得た。残�
 - 実行時プラグイン市場、WASM モデルグラフ
 - プラグイン化のために量子化を粗くする・Top-K を減らす変更
 
-### Phase 17: IDE 的コーディングエージェント（文脈 · ツール · 索引 · 安全な編集） — **計画**
+### Phase 17: 外部接続ガードレール（レート制限 · 429 バックオフ · 許可ホスト） — **計画**
+
+外部参照は**許可**する（モデル `pull`、知識 `search`）。ただし行儀を守る: 設定可能なレート制限、`429` / `Retry-After` の尊重、任意ホストへの無秩序な連打の拒否。hybrid デコードはネットを使わない。本フェーズは既存の外向き経路だけを包む。
+
+**コーディングエージェントより先にする理由:** Phase 18 の `web_search`（および将来のツール外向き）が同じポリシーを継承するため。エージェントを先に出すと、制御されない `curl` がツールループに固定される。
+
+**目標:** `pull` と knowledge バックエンド（および後続エージェントツール）が共有するプロセス内 **HttpPolicy** を一つ置く。速度の正本はホスト開発のまま。これらのガードレールに **Docker は不要**。
+
+**厳守制約:**
+- hybrid / Vulkan / `io_uring` ホットパスを触らない。
+- 正しさのためにコンテナを必須にしない（ポリシーはバイナリ + 設定）。
+- 制限・許可リスト・バックオフ予算を使い切ったら黙って連打せず、明確に失敗する。
+
+**Deps:** Phase 7（`curl`/`wget` の `pull`、knowledge 検索）。Phase 14–16 の速度/family 作業とは独立。**Phase 18 より前**に入れ、コーディングエージェントが同じクライアントを再利用できるようにする。
+
+**設計スケッチ:**
+```text
+pull / search /（後の web_search）
+        ↓
+   HttpPolicy（許可ホスト · QPS · 同時接続 · 429/503 バックオフ）
+        ↓
+   システム curl/wget または共有 fetch ヘルパ
+```
+
+#### 17.1 共有 HttpPolicy
+
+- [ ] 新モジュール（例: `src/net/policy.rs` または `src/http_policy.rs`）: 許可ホスト、ホスト別 + グローバル QPS、最大同時接続、最大リトライ
+- [ ] 設定面: `config_lpcllm` および/または env（`LPC_LLM_HTTP_*`）— 公開 HF / DDG 向けに安全な既定を文書化
+- [ ] **pull**（巨大 blob）と **search**（小さい JSON）でバケット分離（一方が他方を窒息させない）
+- [ ] 単体: 許可リスト拒否、レート制限待ち、リトライ予算
+
+#### 17.2 429 / Retry-After の尊重 · 礼儀正しいバックオフ
+
+- [ ] `429` / `503` 時: あれば `Retry-After`、なければジッタ付き指数バックオフ + 硬上限
+- [ ] 任意の「手段変更」: 反復 429 後はキャッシュ優先 / 再取得スキップ / 間隔拡大（pull のレジュームとの関係を文書化）
+- [ ] バックオフ状態を stderr に適度表示（回数・次の待ち；ホットパスを汚さない）
+- [ ] 予算切れは行動可能なエラーで停止（タイトループ禁止）
+
+#### 17.3 既存外向きの配線
+
+- [ ] [`src/pull.rs`](src/pull.rs) のダウンロードを HttpPolicy 経由に（HEAD + GET）
+- [ ] [`src/knowledge/backend.rs`](src/knowledge/backend.rs) の DuckDuckGo + Custom HTTP を HttpPolicy 経由に
+- [ ] URL 組み立て / 応答パースはポリシーゲート以外いじらない
+- [ ] 常駐デーモンは作らない；ポリシーはプロセスローカル
+
+#### 17.4 ドキュメント / 検証
+
+- [ ] README（EN+JA）: 外向きポリシー、既定値、締め方/緩め方、「推論にネット不要」
+- [ ] 注記: Docker パッケージは後付け任意；ガードレールはアプリ層（設計議論参照）
+- [ ] 手動スモーク: 強制 429 モックまたは文書化した dry-run；低 QPS での search + pull
+- [ ] 17.1–17.3 + テスト + README で **完了**
+
+#### 17.5 範囲外
+
+- 全面 `--network none` / コンテナ実行の必須化
+- hybrid I/O をネット経由の重み取得に置き換えること
+- 自律的な無制限クロール / スキャナ的挙動
+- コーディングエージェントのツールループ本体（Phase 18）
+
+### Phase 18: IDE 的コーディングエージェント（文脈 · ツール · 索引 · 安全な編集） — **計画**
 
 Phase 7–8 は **チャット側 RAG**（`cache/knowledge/` の Web 断片と、シグネチャ／プレビュー中心の短い project-map 概要）まで。制約 RAM 下で **ディレクトリを網羅し、推論し、必要なら Web を引き、コード変更を適用する** IDE 的ループにはまだ届いていない。
 
-**現状ギャップ（Phase 17 が埋めるもの）:**
+**現状ギャップ（Phase 18 が埋めるもの）:**
 | 能力 | 現状 | 目標 |
 |------|------|------|
 | エージェント / ツールループ | `--agent` = SmolLM2 **ルーター**のみ（アダプタ / Expert） | **読む → 検索 → 編集 → テスト** の多段ツール実行 |
@@ -1430,7 +1554,7 @@ Phase 7–8 は **チャット側 RAG**（`cache/knowledge/` の Web 断片と�
 | 常時索引 | 手動 `project-map build` / `rebuild` | 差分再索引（inotify / mtime）、フル rebuild 不要 |
 | write-back | チャット生成のみ；適用経路なし | パッチ適用 + レビュー；破壊的操作のガード |
 
-**再利用する強み:** NVMe 上の project-map + io_uring 風フェッチ；Web → ローカル知識ストア；低 RAM hybrid 推論。Phase 17 はその基板上の **エージェント実行層**であり、第二の推論エンジンではない。
+**再利用する強み:** NVMe 上の project-map + io_uring 風フェッチ；Web → ローカル知識ストア；低 RAM hybrid 推論。Phase 18 はその基板上の **エージェント実行層**であり、第二の推論エンジンではない。
 
 **目標:** テーマ（常駐 ≤16 GiB 級、常時マルチ GPU IDE なし）を崩さず、多段のリポジトリ作業に耐える CLI コーディングエージェントを出す。
 
@@ -1440,48 +1564,48 @@ Phase 7–8 は **チャット側 RAG**（`cache/knowledge/` の Web 断片と�
 - 破壊的 shell / 大量削除は明示 allowlist / 確認。
 - Phase 3 ルーターモードは残す。コーディングエージェントは **別モード**（フラグまたはサブコマンド）。`--agent` の黙っての乗っ取りはしない。
 
-**Deps:** Phase 7 知識 + Phase 8 project-map。Phase 14 速度ゲートと Phase 16 family スロットがあると主モデル拡張と相性がよい。必要なら 16 と並行で 17.1–17.2 から着手可。
+**Deps:** Phase 7 知識 + Phase 8 project-map + **Phase 17 HttpPolicy**（`web_search` 用）。Phase 14 速度ゲートと Phase 16 family スロットがあると主モデル拡張と相性がよい。17 のクライアントがあれば、必要なら 16 と並行で 18.1–18.2 から着手可。
 
 **積み上げ順（リソース安全）:**
 1. 文脈層 → 2. ツール付きエージェント → 3. 索引品質 → 4. 編集安全性。
 
-#### 17.1 文脈層の拡張
+#### 18.1 文脈層の拡張
 
 - [ ] **docs / markdown / よく使う設定** をコードと並んで索引（拡張子 + サイズ上限；バイナリ除外）
 - [ ] **オンデマンド全文 / チャンク read** API（プロジェクト root + 既存 map ヒント）
 - [ ] **チャンク / 総文脈の硬上限**（設定可；既定は hybrid ≤16 GiB セッション向け）
 - [ ] `enrich_user` / エージェントターンへ、無制限成長なしで接続
 
-#### 17.2 ツール付きコーディングエージェント
+#### 18.2 ツール付きコーディングエージェント
 
 - [ ] 新モード（例: `run … --coding-agent` または `lpc-llm agent …`）— Phase 3 ルーター `--agent` は置換しない
-- [ ] ツール: `read` · `grep` · `edit`/`apply_patch` · `shell` · `web_search`（Phase 7 バックエンド再利用）
+- [ ] ツール: `read` · `grep` · `edit`/`apply_patch` · `shell` · `web_search`（Phase 7 バックエンドを **Phase 17 HttpPolicy 経由**で再利用）
 - [ ] 多段ループ: モデルがツール呼び出し → ホスト実行 → 観測を戻す → 停止 / 予算まで
 - [ ] メモリ排他: 大型 MoE と同居時はルーター等を pause / shed（Phase 3 方針の拡張）
 - [ ] 構造化ツールプロトコル（JSON またはタグブロック）+ 厳格パース + 不正呼び出し拒否
 
-#### 17.3 索引品質
+#### 18.3 索引品質
 
 - [ ] 任意 **tree-sitter**（または同等）抽出；ヒューリスティックはフォールバック維持
 - [ ] 任意 **軽量埋め込みモデル**（feature ゲート；ハッシュ経路は既定のまま）
 - [ ] **差分再索引**: mtime / inotify（Linux）で影響サブグラフのみ書き換え
 - [ ] 背景 `project-map` 更新ジョブ；status で鮮度表示
 
-#### 17.4 編集安全性
+#### 18.4 編集安全性
 
 - [ ] unified-diff / search-replace のパッチ適用；書き込み前 dry-run + diff 表示（TTY 確認；`-y` は明示 opt-in）
 - [ ] パス allowlist（プロジェクト root jail）；root 外 / `.git` への書き込みはオプトインなしで拒否
 - [ ] shell ツール: allowlist または確認；コーディングエージェント方針では無制限ネットワーク／プロセスを既定禁止
 - [ ] 適用編集の監査ログ（`cache/` または設定パス）— undo / レビュー用
 
-#### 17.5 検証 / ドキュメント
+#### 18.5 検証 / ドキュメント
 
 - [ ] fixture リポのスモーク: read → grep → patch → 再 read；web_search は任意
 - [ ] 文脈予算の単体（硬上限を超えない）
 - [ ] README（EN+JA）: coding-agent とルーター `--agent` の違い；ツール方針；セキュリティ注記
-- [ ] 17.1–17.2 + 安全 write-back MVP で **完了**可；17.3–17.4 はチェックリスト残りとして後追い可
+- [ ] 18.1–18.2 + 安全 write-back MVP で **完了**可；18.3–18.4 はチェックリスト残りとして後追い可
 
-#### 17.6 範囲外（本フェーズ）
+#### 18.6 範囲外（本フェーズ）
 
 - フル GUI IDE / LSP 製品化
 - 「モノレポ全体を RAM に載せる」無制限方式
@@ -1513,7 +1637,7 @@ Phase 7–8 は **チャット側 RAG**（`cache/knowledge/` の Web 断片と�
 |----------|------|
 | `run … --adapter <name>` | **実装済** |
 | `run … --agent` | **実装済**（`--agent-model` 付き；Phase 3 **ルーター**のみ） |
-| `run … --coding-agent` / `agent …`（ツール） | **計画**（Phase 17；ルーター `--agent` とは別） |
+| `run … --coding-agent` / `agent …`（ツール） | **計画**（Phase 18；ルーター `--agent` とは別） |
 | `run … --project-map` | **実装済**（Phase 8；path または hash） |
 | `run … --knowledge` / `--no-user-profile` | **実装済**（Phase 7） |
 | `adapter list` | **実装済** |
@@ -1544,7 +1668,8 @@ Phase 7–8 は **チャット側 RAG**（`cache/knowledge/` の Web 断片と�
 | デコードスループット（MoE + Vulkan fuse / MoE I/O） | **完了**（Phase 13；~2×；≥3× → Phase 14） |
 | 精度維持のデコード高速化（≥3×） | **進行中**（Phase 14；Softmax GPU · dual-scratch · 条件付き Q8_0） |
 | アーキテクチャ family バックエンド（静的プラグイン / MoE テンプレ） | **計画**（Phase 16；コンパイル時 inventory；ホットパスに dlopen なし） |
-| IDE 的コーディングエージェント（文脈 · ツール · 索引 · 安全な編集） | **計画**（Phase 17；Phase 7–8 基板の上） |
+| 外部接続ガードレール（レート制限 · 429 · 許可ホスト） | **計画**（Phase 17；アプリ層；コーディングエージェントより前） |
+| IDE 的コーディングエージェント（文脈 · ツール · 索引 · 安全な編集） | **計画**（Phase 18；Phase 7–8 基板の上） |
 | CQE 時の ΔW マージ（重み書き換え） | 採用せず（サイドパス方針） |
 
 ---
@@ -1553,14 +1678,15 @@ Phase 7–8 は **チャット側 RAG**（`cache/knowledge/` の Web 断片と�
 
 1. **Phase 14（進行中）** — ホスト暖機 2 通目 ≥3× 計測；任意 logits A/B；層 i∥i+1 QKV パイプライン（ストレッチ）
 2. **Phase 16（計画）** — 14 の速度ゲート後: コア/family 分割 + テンプレ；Gemma4 参照バックエンド切り出し；inventory；回帰 A/B
-3. **Phase 17（計画）** — IDE 的コーディングエージェント: 文脈予算 + docs 索引 → ツールループ → 差分索引 → 安全 write-back（7–8 後は 16 と並行可）
-4. **Phase 13 締め** — RSS / vs `gemma3:27b`（13.1 は 14.4 文書に吸収）
-5. **Phase 6 フォロー** — `job.remote` / `$LPC_LLM_CONVERT_CMD` に実クラスタ・CUDA 変換を接続
-6. **（後続）** Phase 16 スロット経由で新 MoE family: Llama 4 / gpt-oss（テンプレ後の別フェーズ）
-7. **（任意）** 経路探査カタログ `qwen3:30b-a3b`
-8. **（任意）** プロセス内アダプタホットリロード / 会話途中ホットスワップ（Phase 1 + 7.3 残り）
-9. **（任意）** `install.mode = "system"` の `/etc/lpc-llm/config_lpcllm` を同梱するパッケージ化
-10. **（任意）** Gemma vision（project-map inotify は Phase 17.3 に吸収）
+3. **Phase 17（計画）** — 外向き HttpPolicy: レート制限 · 429 バックオフ · 許可ホスト（`pull` / knowledge；エージェントツールより前）
+4. **Phase 18（計画）** — IDE 的コーディングエージェント: 文脈予算 + docs 索引 → ツールループ → 差分索引 → 安全 write-back（17 の後；16 と並行可）
+5. **Phase 13 締め** — RSS / vs `gemma3:27b`（13.1 は 14.4 文書に吸収）
+6. **Phase 6 フォロー** — `job.remote` / `$LPC_LLM_CONVERT_CMD` に実クラスタ・CUDA 変換を接続
+7. **（後続）** Phase 16 スロット経由で新 MoE family: Llama 4 / gpt-oss（テンプレ後の別フェーズ）
+8. **（任意）** 経路探査カタログ `qwen3:30b-a3b`
+9. **（任意）** プロセス内アダプタホットリロード / 会話途中ホットスワップ（Phase 1 + 7.3 残り）
+10. **（任意）** `install.mode = "system"` の `/etc/lpc-llm/config_lpcllm` を同梱するパッケージ化
+11. **（任意）** Gemma vision（project-map inotify は Phase 18.3 に吸収）
 
 ---
 
