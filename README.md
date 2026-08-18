@@ -23,8 +23,12 @@
 
 # English
 
-Ollama-free **pure-Rust local LLM player**.  
-It runs quantized GGUF with Candle, and on the hybrid path streams weights via per-layer pack layout plus `io_uring` / `O_DIRECT` double buffering.
+Ollama-free **pure-Rust local LLM player**.
+Developed and tested on a five-year-old laptop (ThinkPad X13 Gen 1, 32 GB RAM, 1 TB NVMe), targeting the following goals:
+- Run large local LLMs at practical speed without depending on main-memory capacity, by using the PC's various storage media efficiently—including through the choice of implementation language
+- Explore sustainable, reliable methods for LLM development that reduce dependence on individual expertise
+
+Architecturally, it runs quantized GGUF with Candle, and on the hybrid path streams weights via per-layer pack layout plus `io_uring` / `O_DIRECT` double buffering.
 
 - **Inference engine**: in-house (Candle + hybrid I/O). No Ollama / llama.cpp binaries
 - **CUI**: Ollama-like `list` / `pull` / `run` / `rm` / `show` / `adapter`
@@ -577,8 +581,12 @@ See especially the summary, engineering checklist (Phases 4–8), and recommende
 
 # 日本語
 
-Ollama に依存しない、**純 Rust のローカル LLM プレイヤー**です。  
-量子化 GGUF を Candle で推論し、ハイブリッド経路では層ごとの pack 再配置 + `io_uring` / `O_DIRECT` ダブルバッファで重みをストリーミングします。
+Ollama に依存しない、**純 Rust のローカル LLM プレイヤー**です。
+5年前のノートPC"thinkpad x13 gen1 32GB 1TB(nvme)"環境で開発／テストしており、下記の要件を目標にしています。
+- メインメモリ容量に依存せず、PCが持ちうる各種記憶媒体を、開発言語含め効率的に使用することで実用的な速度で大型のローカルLLMを実行
+- LLM開発を、属人化を防ぎながら持続可能で確実な手法とする模索
+
+プロジェクトの構造としては、量子化 GGUF を Candle で推論し、ハイブリッド経路では層ごとの pack 再配置 + `io_uring` / `O_DIRECT` ダブルバッファで重みをストリーミングします。
 
 - **推論エンジン**: 自前（Candle + hybrid I/O）。Ollama / llama.cpp バイナリは使いません
 - **CUI**: Ollama 風の `list` / `pull` / `run` / `rm` / `show` / `adapter`
