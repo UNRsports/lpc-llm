@@ -531,9 +531,9 @@ impl ChatSession {
         );
     }
 
+    /// No explicit reset: hybrid reuses the K/V of the unchanged prompt prefix,
+    /// eager restarts its cache at position 0 on every generate.
     fn stream_generate(&mut self, prompt: &str, max_tokens: usize) -> Result<GenerateOutcome> {
-        self.backend.reset_state();
-
         let mut stdout = io::stdout();
         eprintln!(
             "{} generating (answer streams below; end-of-turn ends the reply) …",

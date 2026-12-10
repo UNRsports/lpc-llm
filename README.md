@@ -477,9 +477,11 @@ lpc-llm io --help
 | Option | Default | Meaning |
 |------------|------|------|
 | `--pull` | off | Pull without prompt if missing |
-| `--hybrid` | on for gemma* | Layer-streaming inference |
+| `--hybrid` | auto (llama / mistral / mixtral / gemma* → hybrid; qwen2 / phi3 → eager) | Force layer-streaming inference |
 | `--hot-layers N` | auto | Force number of RAM-resident layers |
-| `--ram-mib N` | 4096 | Soft budget for hot layers + 2 slots (MiB) |
+| `--ram-mib N` | auto (`MemAvailable` − max(1.5 GiB, 1/8)) | Soft budget for weights + caches (MiB) |
+
+No flags are needed for speed: the hybrid path reuses the K/V of the unchanged conversation prefix across turns and runs self-tuning n-gram speculative decoding (distribution-preserving; pauses itself when it does not beat plain decode). The eager path no longer reloads weights between turns.
 | `--max-tokens N` | 2048 | Complete-answer budget until end-of-turn (floor 2048, ceiling 8192); `/more` only if the ceiling is hit |
 | `--adapter <name>` | none | Bind LoRA side-path (forces hybrid) |
 | `--agent` | off | SmolLM2 router before main (exclusive RAM) |
@@ -1011,9 +1013,11 @@ lpc-llm io --help
 | オプション | 既定 | 意味 |
 |------------|------|------|
 | `--pull` | off | 未導入なら確認なしで pull |
-| `--hybrid` | gemma* は on | 層ストリーミング推論 |
+| `--hybrid` | 自動（llama / mistral / mixtral / gemma* → hybrid、qwen2 / phi3 → eager） | 層ストリーミング推論を強制 |
 | `--hot-layers N` | 自動 | RAM 常駐層数を強制 |
-| `--ram-mib N` | 4096 | ホット層 + 2 スロットのソフト予算 (MiB) |
+| `--ram-mib N` | 自動（`MemAvailable` − max(1.5 GiB, 1/8)） | 重み + キャッシュのソフト予算 (MiB) |
+
+速度のためのフラグ指定は不要です。hybrid 経路は会話の変化していない先頭部分の K/V をターン間で再利用し、自己調整型の n-gram 投機的デコーディング（出力分布は不変。通常デコードより速くならない場合は自動で休止）を行います。eager 経路はターンごとの重み再ロードを行いません。
 | `--max-tokens N` | 2048 | end-of-turn までの回答予算（下限 2048・上限 8192）；天井到達時のみ `/more` |
 | `--adapter <name>` | なし | LoRA サイドパス（hybrid 強制） |
 | `--agent` | off | ルーター後にメイン（RAM 排他） |

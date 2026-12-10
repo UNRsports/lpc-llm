@@ -39,7 +39,7 @@ pub fn run() -> Result<()> {
                     auto_pull: false,
                     hybrid: false,
                     hot_layers: None,
-                    ram_mib: 4096,
+                    ram_mib: None,
                     max_tokens: 2048,
                     adapter: None,
                     agent: false,

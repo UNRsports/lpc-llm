@@ -364,6 +364,36 @@ impl ComputeContext {
     pub fn warm_q4k(&self, w: &QMatMul) {
         self.warm_quant(w, true);
     }
+
+    /// True when cached GPU weight copies live in host RAM (Vulkan buffers here are
+    /// HOST_VISIBLE), i.e. they must be counted against the inference RAM budget.
+    /// False when the startup microbench routed all quant GEMVs to the CPU anyway.
+    pub fn gpu_weights_in_host_ram(&self) -> bool {
+        #[cfg(feature = "vulkan")]
+        if let Some(ref vk) = self.vulkan {
+            return vk.gpu_gemv_worthwhile() || vk.gpu_q8_0_fused_worthwhile();
+        }
+        false
+    }
+
+    /// Cap bytes of cached GPU weight copies (no-op without Vulkan).
+    pub fn set_gpu_weight_budget(&self, bytes: u64) {
+        #[cfg(feature = "vulkan")]
+        if let Some(ref vk) = self.vulkan {
+            vk.set_weight_budget_bytes(bytes);
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = bytes;
+    }
+
+    /// Bytes currently held by cached GPU weight copies.
+    pub fn gpu_weight_bytes(&self) -> u64 {
+        #[cfg(feature = "vulkan")]
+        if let Some(ref vk) = self.vulkan {
+            return vk.weight_bytes_used();
+        }
+        0
+    }
 }
 
 fn parallel_qmatmul(ws: &[&QMatMul], x: &Tensor) -> Result<Vec<Tensor>> {

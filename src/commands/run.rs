@@ -20,7 +20,8 @@ pub struct RunOpts {
     pub auto_pull: bool,
     pub hybrid: bool,
     pub hot_layers: Option<usize>,
-    pub ram_mib: usize,
+    /// `None` = derive from host `MemAvailable` ([`crate::sysmem::auto_ram_budget_mib`]).
+    pub ram_mib: Option<usize>,
     pub max_tokens: usize,
     pub adapter: Option<String>,
     pub agent: bool,
@@ -55,12 +56,40 @@ pub fn run(opts: RunOpts) -> Result<()> {
 
     let (entry, installed) = resolve_run_model(&store, &name, opts.auto_pull)?;
 
+    let ram_mib = match opts.ram_mib {
+        Some(mib) => mib,
+        None => {
+            let auto = crate::sysmem::auto_ram_budget();
+            let mib = auto.mib;
+            match auto.cgroup {
+                None => eprintln!(
+                    "{} RAM budget auto: {mib} MiB (from MemAvailable; override with --ram-mib)",
+                    style("·").cyan()
+                ),
+                Some(cg) => {
+                    eprintln!(
+                        "{} RAM budget auto: {mib} MiB (capped by this terminal's cgroup memory limit {} MiB, {} MiB free under it)",
+                        style("·").cyan(),
+                        cg.limit_mib,
+                        cg.room_mib
+                    );
+                    eprintln!(
+                        "{} the host has more RAM, but pages beyond the cgroup limit get swapped. To use it, launch outside the limit:\n    systemd-run --user --scope -p MemoryHigh=infinity -p MemoryMax=infinity {}",
+                        style("hint:").yellow(),
+                        std::env::args().collect::<Vec<_>>().join(" ")
+                    );
+                }
+            }
+            mib
+        }
+    };
+
     if opts.agent {
         let router_mib = agent::router_ram_hint_mib(&opts.agent_model);
-        if router_mib > opts.ram_mib {
+        if router_mib > ram_mib {
             return Err(AppError::msg(format!(
-                "--agent router `{}` needs ~{router_mib} MiB but --ram-mib is {}",
-                opts.agent_model, opts.ram_mib
+                "--agent router `{}` needs ~{router_mib} MiB but the RAM budget is {ram_mib} MiB",
+                opts.agent_model
             )));
         }
         let router_entry = catalog::find(&opts.agent_model).ok_or_else(|| {
@@ -86,7 +115,7 @@ pub fn run(opts: RunOpts) -> Result<()> {
 
     let pack_cache = store.pack_cache_dir(&entry.name);
     let cfg = HybridConfig {
-        ram_budget_mib: opts.ram_mib,
+        ram_budget_mib: ram_mib,
         hot_layers: opts.hot_layers,
         first_burst_tokens: 0,
         adapter_resident_bytes: 0, // filled after adapter resolve
@@ -120,10 +149,19 @@ pub fn run(opts: RunOpts) -> Result<()> {
         opts.no_user_profile,
     )?;
 
+    let architecture = crate::engine::read_architecture(&installed.model_path)?;
+    let hybrid_ok = crate::hybrid::supports_architecture(&architecture);
     let use_hybrid = opts.hybrid
         || adapter_name.is_some()
         || opts.project_map.is_some()
-        || entry.name.starts_with("gemma");
+        || hybrid_ok;
+    if use_hybrid && !hybrid_ok {
+        eprintln!(
+            "{} warning: hybrid path is not verified for architecture `{architecture}` \
+             (forced by --hybrid / --adapter / --project-map)",
+            style("!").yellow()
+        );
+    }
 
     let (adapter_set, cfg) =
         resolve_adapter(&store, &entry.name, adapter_name.as_deref(), cfg)?;

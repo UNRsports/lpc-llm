@@ -23,6 +23,11 @@ const SPIRV_SOFTMAX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/softmax_f
 /// Cap cached weight buffers. Hot (pinned) + recent experts.
 const MAX_WEIGHT_CACHE: usize = 4096;
 
+/// Q6_K blocks are 210 bytes (not 4-aligned); pad so u32 storage loads are in-bounds.
+fn padded_weight_len(len: usize) -> usize {
+    ((len + 3) / 4 * 4).max(4)
+}
+
 /// Max independent GEMVs recorded into one submit (Top-8 gates+ups=16, Q/K/V, …).
 const FUSED_MAX_OPS: usize = 16;
 
@@ -196,6 +201,11 @@ pub struct VulkanContext {
     weight_lru: Mutex<VecDeque<usize>>,
     /// Hot-layer keys that LRU must never evict.
     weight_pinned: Mutex<HashSet<usize>>,
+    /// Bytes held by `weight_cache`. Weight buffers are HOST_VISIBLE (system RAM on
+    /// iGPU / UMA), so this is extra host memory on top of the CPU-side tensors.
+    weight_bytes_used: AtomicU64,
+    /// Upper bound for `weight_bytes_used` (set from the inference RAM budget).
+    weight_bytes_limit: AtomicU64,
     /// Dual scratch slots for ping-pong (wait only the slot being reused).
     scratches: Mutex<[Option<SubmitResources>; 2]>,
     scratch_rr: AtomicU64,
@@ -313,6 +323,8 @@ impl VulkanContext {
             weight_cache: Mutex::new(HashMap::new()),
             weight_lru: Mutex::new(VecDeque::new()),
             weight_pinned: Mutex::new(HashSet::new()),
+            weight_bytes_used: AtomicU64::new(0),
+            weight_bytes_limit: AtomicU64::new(u64::MAX),
             scratches: Mutex::new([None, None]),
             scratch_rr: AtomicU64::new(0),
             gpu_gemv_worthwhile: true,
@@ -797,8 +809,15 @@ impl VulkanContext {
                 Self::touch_lru(&mut lru, key);
                 return Ok(());
             }
+            let need = padded_weight_len(bytes.len()) as u64;
+            let limit = self.weight_bytes_limit.load(Ordering::Relaxed);
+            if need > limit {
+                return Err(AppError::msg("vulkan-skip: weight larger than VRAM byte budget"));
+            }
             // Evict LRU entries that are not pinned and not in the current fused batch.
-            while cache.len() >= MAX_WEIGHT_CACHE {
+            while cache.len() >= MAX_WEIGHT_CACHE
+                || self.weight_bytes_used.load(Ordering::Relaxed).saturating_add(need) > limit
+            {
                 let mut lru = self
                     .weight_lru
                     .lock()
@@ -826,6 +845,7 @@ impl VulkanContext {
                 }
                 if let Some(old) = cache.remove(&old_key) {
                     drop(lru);
+                    self.weight_bytes_used.fetch_sub(old.size, Ordering::Relaxed);
                     self.destroy_buffer(old);
                 } else {
                     break;
@@ -846,9 +866,19 @@ impl VulkanContext {
             self.destroy_buffer(buf);
             return Ok(());
         }
+        self.weight_bytes_used.fetch_add(buf.size, Ordering::Relaxed);
         cache.insert(key, buf);
         Self::touch_lru(&mut lru, key);
         Ok(())
+    }
+
+    /// Cap host memory used by cached weight buffers (bytes).
+    pub fn set_weight_budget_bytes(&self, bytes: u64) {
+        self.weight_bytes_limit.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn weight_bytes_used(&self) -> u64 {
+        self.weight_bytes_used.load(Ordering::Relaxed)
     }
 
     fn ensure_scratch(&self) -> Result<()> {
@@ -1553,8 +1583,7 @@ impl VulkanContext {
     }
 
     fn upload_bytes(&self, data: &[u8]) -> Result<GpuBuffer> {
-        // Q6_K blocks are 210 bytes (not 4-aligned); pad so u32 storage loads are in-bounds.
-        let padded = ((data.len() + 3) / 4 * 4).max(4);
+        let padded = padded_weight_len(data.len());
         let buf = self.alloc_buffer(
             padded as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER,

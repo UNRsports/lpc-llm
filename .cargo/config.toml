@@ -9,3 +9,9 @@
 # install-dev.sh always writes to <repo>/target (ignores ambient CARGO_TARGET_DIR).
 # Override with: LPC_LLM_TARGET_DIR=... ./scripts/install-dev.sh
 # Paths: lpc-llm config show  /  config_lpcllm.example
+
+# Candle selects its AVX2/FMA quantized kernels at compile time
+# (`#[cfg(target_feature = "avx2")]`); the default x86-64 baseline falls back to
+# scalar Q4_K/Q8_K dot products. x86-64-v3 = AVX2 + FMA + F16C (Haswell / Zen and later).
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

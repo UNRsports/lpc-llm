@@ -128,6 +128,11 @@ impl PrefetchBuffer {
         self.map.as_mut_ptr()
     }
 
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.map.as_ptr()
+    }
+
     /// CPU-side view of the currently loaded weight slice.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
@@ -308,6 +313,12 @@ impl PrefetchRing {
     #[inline]
     pub fn get_mut(&mut self, index: usize) -> Result<&mut PrefetchBuffer> {
         self.slots.get_mut(index).ok_or(IoError::BadSlot(index))
+    }
+
+    /// All slots as disjoint mutable buffers (batched DMA).
+    #[inline]
+    pub fn slots_mut(&mut self) -> &mut [PrefetchBuffer] {
+        &mut self.slots
     }
 
     #[allow(dead_code)]

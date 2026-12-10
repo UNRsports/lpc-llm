@@ -12,7 +12,6 @@ use std::time::Instant;
 use candle_core::quantized::{ggml_file, QMatMul, QTensor};
 use candle_core::{DType, Device, IndexOp, Module, Tensor};
 use candle_nn::{ops, Embedding};
-use candle_transformers::generation::LogitsProcessor;
 use tokenizers::Tokenizer;
 
 use crate::adapter::{AdapterSet, LayerLora, LoraDelta};
@@ -24,8 +23,26 @@ use crate::io::nvme::AsyncNvmeReader;
 use crate::io::pack::{ensure_experts_packed, ensure_packed, PackedExperts};
 use crate::io::prefetch::{try_raise_memlock_limit, PrefetchBufferManager, PrefetchRing};
 use crate::progress;
+use crate::spec::{ngram_draft, Sampler, SpecController, Verdict, DRAFT_LEN_MAX};
 
 const MAX_SEQ_LEN: usize = 4096;
+/// Extra K/V positions kept beyond the sliding window so speculative rollbacks and
+/// small cross-turn retokenization differences can truncate without recompute.
+const SLIDING_KV_SLACK: usize = 128;
+const _: () = assert!(SLIDING_KV_SLACK > DRAFT_LEN_MAX + 1);
+/// Bound on cached attention masks (prefill masks are large and rarely reused).
+const MASK_CACHE_MAX: usize = 64;
+/// Share of the RAM budget given to Vulkan weight copies (1/N).
+const GPU_WEIGHT_BUDGET_DIVISOR: usize = 3;
+
+/// Architectures whose tensors / attention the hybrid path implements faithfully.
+/// (qwen2 needs QKV biases and phi3 uses fused QKV — those stay on the eager path.)
+pub fn supports_architecture(arch: &str) -> bool {
+    matches!(
+        arch.to_ascii_lowercase().as_str(),
+        "llama" | "mistral" | "mixtral" | "gemma" | "gemma2" | "gemma3" | "gemma4"
+    )
+}
 
 /// Tunables for hybrid memory / SSD balance.
 #[derive(Debug, Clone)]
@@ -129,6 +146,8 @@ struct ExpertLru {
     capacity: usize,
     hits: u64,
     misses: u64,
+    /// The "growth paused by memory pressure" notice was already printed.
+    low_mem_warned: bool,
 }
 
 impl ExpertLru {
@@ -139,6 +158,7 @@ impl ExpertLru {
             capacity: capacity.max(1),
             hits: 0,
             misses: 0,
+            low_mem_warned: false,
         }
     }
 
@@ -148,6 +168,11 @@ impl ExpertLru {
 
     fn snapshot(&self) -> (usize, usize, u64, u64) {
         (self.map.len(), self.capacity, self.hits, self.misses)
+    }
+
+    /// True when the next insert adds memory instead of evicting.
+    fn will_grow(&self) -> bool {
+        self.map.len() < self.capacity
     }
 
     fn reset_counters(&mut self) {
@@ -292,8 +317,12 @@ pub struct HybridEngine {
     sin_local: Option<Tensor>,
     neg_inf: Tensor,
     kv_cache: Vec<Option<(Tensor, Tensor)>>,
-    /// Masks keyed by `(seq_len, window)` where `window == 0` means full causal.
-    masks: HashMap<(usize, usize), Tensor>,
+    /// Token ids whose K/V occupy positions `0..len` of `kv_cache` (prefix reuse).
+    cached_tokens: Vec<u32>,
+    /// Attention masks keyed by `(query_len, query_offset_in_kv, window)`.
+    masks: HashMap<(usize, usize, usize), Tensor>,
+    /// Self-tuning n-gram speculative decoding state (persists across turns).
+    spec: SpecController,
     buffers: PrefetchBufferManager,
     reader: AsyncNvmeReader,
     /// MoE expert pack + DMA ring (absent on dense models).
@@ -337,13 +366,24 @@ struct MoeRuntime {
 impl HybridEngine {
     pub fn load_with_config(
         path: impl AsRef<std::path::Path>,
-        config: HybridConfig,
+        mut config: HybridConfig,
         pack_cache: impl AsRef<std::path::Path>,
         adapter: Option<AdapterSet>,
         compute: ComputeContext,
     ) -> Result<Self> {
         let path = path.as_ref();
         let pack_cache = pack_cache.as_ref();
+        if compute.gpu_weights_in_host_ram() {
+            // GPU weight copies duplicate CPU tensors in host RAM: carve them out of
+            // the budget so CPU-side planning + GPU cache stay within it together.
+            let gpu_mib = config.ram_budget_mib / GPU_WEIGHT_BUDGET_DIVISOR;
+            config.ram_budget_mib -= gpu_mib;
+            compute.set_gpu_weight_budget((gpu_mib as u64) * 1024 * 1024);
+            eprintln!(
+                "memory: GPU weight cache ≤ {gpu_mib} MiB (host RAM); CPU-side budget {} MiB",
+                config.ram_budget_mib
+            );
+        }
         try_raise_memlock_limit();
         let mut map = GgufLayerMap::open(path).map_err(|e| AppError::msg(e.to_string()))?;
         let device = compute.device().clone();
@@ -467,11 +507,11 @@ impl HybridEngine {
         let emb_dim = map.embedding_length;
         // Large-vocab MoE (Gemma 4): keep embeddings in f16 to stay under --ram-mib.
         progress::note("dequantizing token embeddings …");
-        let emb_tensor = tok_q.dequantize(&device)?;
-        let emb_tensor = if map.is_gemma4() || emb_tensor.elem_count() > 200_000_000 {
-            emb_tensor.to_dtype(DType::F16)?
+        let emb_elems = tok_q.shape().elem_count();
+        let emb_tensor = if map.is_gemma4() || emb_elems > 200_000_000 {
+            dequantize_rows_f16(&tok_q, &device)?
         } else {
-            emb_tensor
+            tok_q.dequantize(&device)?
         };
         let emb_resident = emb_tensor.elem_count()
             * match emb_tensor.dtype() {
@@ -567,6 +607,7 @@ impl HybridEngine {
         // --- (中〜大) pin hot layers ---
         let mut resident = Vec::with_capacity(n_layers);
         resident.resize_with(n_layers, || None);
+        let mut hot_count = hot_count;
         if hot_count > 0 {
             progress::phase(
                 4,
@@ -577,6 +618,16 @@ impl HybridEngine {
             let mut pin_prog = progress::Counter::start("pinned layer", hot_count);
             for i in 0..hot_count {
                 let plan = &packed.layers[i];
+                // Live check: other processes may have taken RAM since planning.
+                let need_mib = plan.read_len.saturating_mul(2) / (1024 * 1024) + 1;
+                if let Some(reason) = crate::sysmem::exhaustion_reason(need_mib) {
+                    eprintln!(
+                        "\nmemory: host RAM is nearly exhausted ({reason}) — pinned {i}/{hot_count} layers; \
+                         the rest stream from NVMe"
+                    );
+                    hot_count = i;
+                    break;
+                }
                 let mut buf = vec![0u8; plan.read_len];
                 pack_file.seek(SeekFrom::Start(plan.read_offset))?;
                 // Pack is 4K-aligned; buffered read is fine for one-time pin.
@@ -661,7 +712,9 @@ impl HybridEngine {
             sin_local,
             neg_inf,
             kv_cache: vec![None; n_layers],
+            cached_tokens: Vec::new(),
             masks: HashMap::new(),
+            spec: SpecController::new(),
             buffers,
             reader,
             moe_runtime,
@@ -682,6 +735,10 @@ impl HybridEngine {
 
     /// Agent / caller may set preferred expert IDs for the next forward (prefetch hints).
     pub fn set_expert_prefetch_hints(&mut self, hints: Vec<usize>) {
+        if hints != self.expert_prefetch_hints {
+            // Hints bias routing, so cached K/V computed under old hints is stale.
+            self.reset_state();
+        }
         self.expert_prefetch_hints = hints;
     }
 
@@ -707,7 +764,93 @@ impl HybridEngine {
         for slot in &mut self.kv_cache {
             *slot = None;
         }
+        self.cached_tokens.clear();
         self.masks.clear();
+    }
+
+    /// Earliest absolute position whose K/V a layer must still hold so that the
+    /// next token at position `new_len` attends correctly.
+    fn required_kv_start(&self, layer_idx: usize, new_len: usize) -> usize {
+        let window = self.map.sliding_window.unwrap_or(0);
+        if self.map.layer_sliding(layer_idx) && window > 0 {
+            new_len.saturating_sub(window)
+        } else {
+            0
+        }
+    }
+
+    /// True when every layer's cache still covers what position `new_len` needs.
+    fn can_truncate_to(&self, new_len: usize) -> bool {
+        let total = self.cached_tokens.len();
+        if new_len > total {
+            return false;
+        }
+        for (layer_idx, slot) in self.kv_cache.iter().enumerate() {
+            let Some((k, _)) = slot else {
+                if new_len > 0 {
+                    return false;
+                }
+                continue;
+            };
+            let held = match k.dim(2) {
+                Ok(n) => n,
+                Err(_) => return false,
+            };
+            let start = total.saturating_sub(held);
+            if start > self.required_kv_start(layer_idx, new_len) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Drop cached K/V for positions `>= new_len` (callers check [`Self::can_truncate_to`]).
+    fn truncate_kv(&mut self, new_len: usize) -> Result<()> {
+        let total = self.cached_tokens.len();
+        if new_len >= total {
+            return Ok(());
+        }
+        if new_len == 0 {
+            self.reset_state();
+            return Ok(());
+        }
+        for slot in &mut self.kv_cache {
+            let Some((k, v)) = slot.as_ref() else {
+                continue;
+            };
+            let held = k.dim(2)?;
+            let start = total.saturating_sub(held);
+            if new_len <= start {
+                return Err(AppError::msg(format!(
+                    "KV truncate to {new_len} below layer cache start {start}"
+                )));
+            }
+            let keep = new_len - start;
+            if keep < held {
+                let k2 = k.narrow(2, 0, keep)?;
+                let v2 = v.narrow(2, 0, keep)?;
+                *slot = Some((k2, v2));
+            }
+        }
+        self.cached_tokens.truncate(new_len);
+        Ok(())
+    }
+
+    /// Longest cached prefix of `tokens` that can be reused (≥1 token is always recomputed).
+    fn reusable_prefix(&self, tokens: &[u32]) -> usize {
+        let mut lcp = 0usize;
+        for (a, b) in self.cached_tokens.iter().zip(tokens.iter()) {
+            if a != b {
+                break;
+            }
+            lcp += 1;
+        }
+        let reuse = lcp.min(tokens.len().saturating_sub(1));
+        if reuse > 0 && self.can_truncate_to(reuse) {
+            reuse
+        } else {
+            0
+        }
     }
 
     pub fn n_layers(&self) -> usize {
@@ -728,6 +871,7 @@ impl HybridEngine {
             lora.truncate(n);
         }
         self.lora = lora;
+        self.reset_state();
     }
 
     /// `(out_features, in_features)` for a dense projection weight in `blk.{i}.*`.
@@ -763,20 +907,37 @@ impl HybridEngine {
         if tokens.is_empty() {
             return Err(AppError::msg("empty prompt"));
         }
+        if tokens.len() >= MAX_SEQ_LEN {
+            return Err(AppError::msg(format!(
+                "prompt is {} tokens; this build supports up to {MAX_SEQ_LEN} \
+                 (use /clear to drop history)",
+                tokens.len()
+            )));
+        }
+
+        // Reuse K/V for the unchanged prefix (previous turns of the conversation).
+        let reuse = self.reusable_prefix(&tokens);
+        if reuse == 0 {
+            self.reset_state();
+        } else {
+            self.truncate_kv(reuse)?;
+        }
 
         // Warm first streamed layer during prefill setup (TTFT).
         self.warm_first_stream_layer()?;
 
-        let mut logits_processor = LogitsProcessor::new(42, Some(temperature), None);
+        let mut sampler = Sampler::new(42, temperature);
         let eos = eos_ids(tokenizer);
 
         let n_layers = self.packed_layers.len();
+        let prompt_len = tokens.len();
+        let new_prompt_tokens = prompt_len - reuse;
         progress::phase(
             1,
             2,
             &format!(
-                "prefill {} prompt tokens × {} layers{}",
-                tokens.len(),
+                "prefill {} prompt tokens (reused {reuse} cached) × {} layers{}",
+                new_prompt_tokens,
                 n_layers,
                 if self.moe_runtime.is_some() {
                     " (MoE Top-K DMA; first token can take minutes)"
@@ -787,13 +948,14 @@ impl HybridEngine {
         );
         self.report_prefill = true;
         let t_prefill = Instant::now();
-        let input = Tensor::new(tokens.as_slice(), &self.device)?.unsqueeze(0)?;
-        let mut logits = prepare_logits(self.forward(&input, 0)?)?;
+        let input = Tensor::new(&tokens[reuse..], &self.device)?.unsqueeze(0)?;
+        let prefill_logits = logits_to_vec(&prepare_logits(self.forward(&input, reuse)?)?)?;
+        self.cached_tokens = tokens.clone();
         self.report_prefill = false;
         let prefill_s = t_prefill.elapsed().as_secs_f64();
         let (fill, cap, pre_hits, pre_miss) = self.expert_cache.snapshot();
         self.expert_cache.reset_counters();
-        let prompt_tok = tokens.len();
+        let prompt_tok = new_prompt_tokens;
         progress::phase(
             2,
             2,
@@ -813,32 +975,109 @@ impl HybridEngine {
         let mut generated = String::new();
         let mut tokens_generated = 0usize;
         let mut hit_eos = false;
+        let mut drafted_total = 0usize;
+        let mut accepted_total = 0usize;
+        let mut forward_steps = 0usize;
         let t_decode = Instant::now();
-        for _ in 0..max_tokens {
-            let next = logits_processor.sample(&logits)?;
-            tokens.push(next);
-            tokens_generated += 1;
-            let piece = tokenizer
-                .decode(&[next], true)
-                .map_err(|e| AppError::msg(format!("decode: {e}")))?;
-            on_token(&piece)?;
-            generated.push_str(&piece);
-            if eos.contains(&next) {
-                hit_eos = true;
-                break;
+
+        // `next` is sampled but not yet forwarded; K/V covers `tokens[..len-1]` after push.
+        let mut next = sampler.sample(&prefill_logits)?;
+        if max_tokens > 0 {
+            loop {
+                tokens.push(next);
+                tokens_generated += 1;
+                emit_token(tokenizer, next, &mut generated, &mut on_token)?;
+                if eos.contains(&next) {
+                    hit_eos = true;
+                    break;
+                }
+                if tokens_generated >= max_tokens || tokens.len() >= MAX_SEQ_LEN {
+                    break;
+                }
+
+                let base = tokens.len() - 1;
+                let room_budget = max_tokens - tokens_generated;
+                let room_ctx = MAX_SEQ_LEN - tokens.len();
+                let want = self.spec.next_draft_len().min(room_budget).min(room_ctx);
+                let draft = ngram_draft(&tokens, want);
+
+                let mut input_ids = Vec::with_capacity(1 + draft.len());
+                input_ids.push(next);
+                input_ids.extend_from_slice(&draft);
+                let input = Tensor::new(input_ids.as_slice(), &self.device)?.unsqueeze(0)?;
+                let t_step = Instant::now();
+                forward_steps += 1;
+
+                if draft.is_empty() {
+                    let logits = logits_to_vec(&prepare_logits(self.forward(&input, base)?)?)?;
+                    self.cached_tokens.push(next);
+                    self.spec.record_plain(t_step.elapsed().as_secs_f64());
+                    next = sampler.sample(&logits)?;
+                    continue;
+                }
+
+                let rows = self.forward_all_logits(&input, base)?;
+                self.cached_tokens.extend_from_slice(&input_ids);
+
+                let mut accepted = 0usize;
+                let mut replacement: Option<u32> = None;
+                let mut stop = false;
+                for (j, &d) in draft.iter().enumerate() {
+                    match sampler.verify(&rows[j], d)? {
+                        Verdict::Accept => {
+                            accepted += 1;
+                            tokens.push(d);
+                            tokens_generated += 1;
+                            emit_token(tokenizer, d, &mut generated, &mut on_token)?;
+                            if eos.contains(&d) {
+                                hit_eos = true;
+                                stop = true;
+                                break;
+                            }
+                            if tokens_generated >= max_tokens {
+                                stop = true;
+                                break;
+                            }
+                        }
+                        Verdict::Replace(t) => {
+                            replacement = Some(t);
+                            break;
+                        }
+                    }
+                }
+
+                self.truncate_kv(base + 1 + accepted)?;
+                self.spec
+                    .record_spec(draft.len(), accepted, t_step.elapsed().as_secs_f64());
+                drafted_total += draft.len();
+                accepted_total += accepted;
+                if stop {
+                    break;
+                }
+                next = match replacement {
+                    Some(t) => t,
+                    None => sampler.sample(&rows[draft.len()])?,
+                };
             }
-            let input = Tensor::new(&[next], &self.device)?.unsqueeze(0)?;
-            logits = prepare_logits(self.forward(&input, tokens.len() - 1)?)?;
         }
         let decode_s = t_decode.elapsed().as_secs_f64();
         let (_, _, dec_hits, dec_miss) = self.expert_cache.snapshot();
         let decode_tps = tokens_generated as f64 / decode_s.max(1e-6);
         let mut bench_lines = vec![format!(
-            "[bench] TTFT={prefill_s:.2}s  decode={tokens_generated} tok in {decode_s:.2}s \
-             ({decode_tps:.2} tok/s)  expert decode hits={dec_hits}/misses={dec_miss}"
+            "[bench] TTFT={prefill_s:.2}s (prefix reuse {reuse}/{prompt_len} tok)  \
+             decode={tokens_generated} tok in {decode_s:.2}s ({decode_tps:.2} tok/s, \
+             {forward_steps} forwards)  expert decode hits={dec_hits}/misses={dec_miss}"
         )];
+        if drafted_total > 0 {
+            bench_lines.push(format!(
+                "[bench] n-gram speculation accepted {accepted_total}/{drafted_total} drafted tokens"
+            ));
+        }
         if let Some((submits, skips)) = self.compute.vulkan_stats() {
-            bench_lines.push(format!("[bench] vulkan submits={submits} skips={skips}"));
+            bench_lines.push(format!(
+                "[bench] vulkan submits={submits} skips={skips} weight cache={} MiB",
+                self.compute.gpu_weight_bytes() / (1024 * 1024)
+            ));
         }
         Ok(crate::engine::GenerateOutcome {
             text: generated,
@@ -872,6 +1111,27 @@ impl HybridEngine {
         self.apply_final_softcap(logits)
     }
 
+    /// Logits for every input position (speculative verify), clamped like [`prepare_logits`].
+    fn forward_all_logits(&mut self, x: &Tensor, index_pos: usize) -> Result<Vec<Vec<f32>>> {
+        let (_b, seq_len) = x.dims2()?;
+        let xs = self.forward_hidden(x, index_pos)?;
+        // One lm_head pass over all positions (weights read once, not per row).
+        let logits = self.compute.qmatmul(&self.output, &xs)?;
+        let logits = self.apply_final_softcap(logits)?;
+        let logits = logits
+            .squeeze(0)?
+            .clamp(-100.0, 100.0)?
+            .to_dtype(DType::F32)?;
+        let rows = logits.to_vec2::<f32>()?;
+        if rows.len() != seq_len {
+            return Err(AppError::msg(format!(
+                "verify logits rows {} != input length {seq_len}",
+                rows.len()
+            )));
+        }
+        Ok(rows)
+    }
+
     /// Full-sequence logits for LoRA SFT (`adapter create`).
     ///
     /// Uses a dequantized / f16 matmul lm_head so gradients reach the LoRA
@@ -896,8 +1156,6 @@ impl HybridEngine {
 
     /// Hidden states after `output_norm`, shape `[B, T, C]`.
     fn forward_hidden(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
-        let (_b, seq_len) = x.dims2()?;
-
         let mut xs = self.embeddings.forward(x)?;
         // Embeddings may be stored as F16 to save RAM; Candle rms_norm / most
         // matmuls expect F32 activations.
@@ -920,20 +1178,13 @@ impl HybridEngine {
         }
 
         for i in 0..n {
-            // Per-layer mask: Gemma3 local layers use sliding-window+causal.
-            let mask = if seq_len == 1 {
-                None
-            } else {
-                Some(self.mask_for_layer(i, seq_len)?)
-            };
-
             if i < self.hot_count {
                 // Resident path — no I/O.
                 // Safety: temporarily take layer, run, put back.
                 let layer = self.resident[i]
                     .take()
                     .ok_or_else(|| AppError::msg(format!("hot layer {i} missing")))?;
-                xs = self.forward_one_layer(i, &layer, &xs, mask.as_ref(), index_pos)?;
+                xs = self.forward_one_layer(i, &layer, &xs, index_pos)?;
                 self.resident[i] = Some(layer);
                 if self.report_prefill {
                     eprint!("\r  prefill layer {}/{} …", i + 1, n);
@@ -968,7 +1219,7 @@ impl HybridEngine {
                 let buf = self.buffers.get(compute_slot)?;
                 materialize_layer(&plan, buf.as_slice(), &self.map, &self.device)?
             };
-            xs = self.forward_one_layer(i, &layer, &xs, mask.as_ref(), index_pos)?;
+            xs = self.forward_one_layer(i, &layer, &xs, index_pos)?;
             if self.report_prefill {
                 eprint!("\r  prefill layer {}/{} …", i + 1, n);
                 let _ = std::io::stderr().flush();
@@ -1001,12 +1252,11 @@ impl HybridEngine {
         layer_idx: usize,
         layer: &LayerLive,
         xs: &Tensor,
-        mask: Option<&Tensor>,
         index_pos: usize,
     ) -> Result<Tensor> {
         let residual = xs;
         let x = layer.attn_norm.forward(xs)?;
-        let attn = self.forward_attn(layer_idx, layer, &x, mask, index_pos)?;
+        let attn = self.forward_attn(layer_idx, layer, &x, index_pos)?;
         let attn = match &layer.post_attention_norm {
             Some(n) => n.forward(&attn)?,
             None => attn,
@@ -1188,9 +1438,6 @@ impl HybridEngine {
             .filter_map(|(i, v)| if v.is_empty() { None } else { Some(i) })
             .collect();
 
-        if seq_len == 1 {
-            self.prefetch_speculative_experts(layer_idx)?;
-        }
         let jobs = self.collect_moe_jobs(
             layer_idx,
             &active,
@@ -1299,9 +1546,6 @@ impl HybridEngine {
             .filter_map(|(i, v)| if v.is_empty() { None } else { Some(i) })
             .collect();
 
-        if seq_len == 1 {
-            self.prefetch_speculative_experts(layer_idx)?;
-        }
         let jobs = self.collect_moe_jobs(
             layer_idx,
             &active,
@@ -1323,25 +1567,63 @@ impl HybridEngine {
         Ok(ys.reshape((b_size, seq_len, hidden_dim))?)
     }
 
-    fn prefetch_speculative_experts(&mut self, layer_idx: usize) -> Result<()> {
-        let Some(prev) = self.last_experts.get(layer_idx).cloned() else {
-            return Ok(());
+    /// Read every non-cached expert of `active` with batched (concurrent) DMA and
+    /// materialize them. Returns the loaded experts keyed by expert id.
+    fn batch_load_misses(
+        &mut self,
+        layer_idx: usize,
+        active: &[usize],
+        use_gelu: bool,
+    ) -> Result<HashMap<usize, Mlp>> {
+        let mut loaded = HashMap::new();
+        let misses: Vec<usize> = active
+            .iter()
+            .copied()
+            .filter(|&e| !self.expert_cache.contains((layer_idx, e)))
+            .collect();
+        if misses.len() < 2 {
+            return Ok(loaded);
+        }
+        let Some(rt) = self.moe_runtime.as_ref() else {
+            return Ok(loaded);
         };
-        let n_slots = self
-            .moe_runtime
-            .as_ref()
-            .map(|m| m.ring.len())
-            .unwrap_or(0);
-        if n_slots == 0 {
-            return Ok(());
-        }
-        for (i, &eid) in prev.iter().enumerate() {
-            if self.expert_cache.contains((layer_idx, eid)) {
-                continue;
+        let per_batch = rt.ring.len().min(rt.reader.batch_capacity()).max(1);
+        self.wait_expert_dma()?;
+
+        for chunk in misses.chunks(per_batch) {
+            let rt = self
+                .moe_runtime
+                .as_mut()
+                .ok_or_else(|| AppError::msg("MoE runtime missing"))?;
+            let mut plans = Vec::with_capacity(chunk.len());
+            for &eid in chunk {
+                let plan = rt.packed.plan(layer_idx, eid).ok_or_else(|| {
+                    AppError::msg(format!("missing expert plan layer={layer_idx} expert={eid}"))
+                })?;
+                plans.push(plan.clone());
             }
-            self.start_dma_expert(layer_idx, eid, i % n_slots)?;
+            {
+                let MoeRuntime { ring, reader, .. } = rt;
+                let reqs: Vec<_> = ring
+                    .slots_mut()
+                    .iter_mut()
+                    .zip(plans.iter())
+                    .map(|(buf, p)| (buf, p.read_offset, p.read_len))
+                    .collect();
+                reader.read_batch(reqs)?;
+            }
+            for (slot, &eid) in chunk.iter().enumerate() {
+                if let Some(entry) = rt.slot_expert.get_mut(slot) {
+                    *entry = Some((layer_idx, eid));
+                }
+            }
+            for (slot, &eid) in chunk.iter().enumerate() {
+                let mlp = self.materialize_from_slot(layer_idx, eid, slot, &plans[slot], use_gelu)?;
+                self.expert_cache.misses = self.expert_cache.misses.saturating_add(1);
+                loaded.insert(eid, mlp);
+            }
         }
-        Ok(())
+        Ok(loaded)
     }
 
     fn collect_moe_jobs(
@@ -1359,16 +1641,22 @@ impl HybridEngine {
             .map(|m| m.ring.len())
             .unwrap_or(2)
             .max(1);
+        let mut preloaded = self.batch_load_misses(layer_idx, active, use_gelu)?;
         let mut jobs = Vec::with_capacity(active.len());
         for (ai, &expert_id) in active.iter().enumerate() {
             let slot = ai % n_slots;
             if let Some(&next_id) = active.get(ai + 1) {
-                if !self.expert_cache.contains((layer_idx, next_id)) {
+                if !preloaded.contains_key(&next_id)
+                    && !self.expert_cache.contains((layer_idx, next_id))
+                {
                     let next_slot = (ai + 1) % n_slots;
                     self.start_dma_expert(layer_idx, next_id, next_slot)?;
                 }
             }
-            let mlp = self.load_expert_mlp(layer_idx, expert_id, slot, use_gelu)?;
+            let mlp = match preloaded.remove(&expert_id) {
+                Some(m) => m,
+                None => self.load_expert_mlp(layer_idx, expert_id, slot, use_gelu)?,
+            };
             let row_ids = &top_x[expert_id];
             if row_ids.is_empty() {
                 continue;
@@ -1464,15 +1752,50 @@ impl HybridEngine {
             .moe_runtime
             .as_ref()
             .ok_or_else(|| AppError::msg("MoE runtime missing"))?;
-        let plan = rt.packed.plan(layer_idx, expert_id).ok_or_else(|| {
-            AppError::msg(format!(
-                "missing expert plan layer={layer_idx} expert={expert_id}"
-            ))
-        })?;
+        let plan = rt
+            .packed
+            .plan(layer_idx, expert_id)
+            .ok_or_else(|| {
+                AppError::msg(format!(
+                    "missing expert plan layer={layer_idx} expert={expert_id}"
+                ))
+            })?
+            .clone();
+        self.materialize_from_slot(layer_idx, expert_id, slot, &plan, use_gelu)
+    }
+
+    /// Build an expert MLP from a filled ring slot, warm it, and insert into the RAM LRU.
+    fn materialize_from_slot(
+        &mut self,
+        layer_idx: usize,
+        expert_id: usize,
+        slot: usize,
+        plan: &ExpertDmaPlan,
+        use_gelu: bool,
+    ) -> Result<Mlp> {
+        let key = (layer_idx, expert_id);
+        let rt = self
+            .moe_runtime
+            .as_ref()
+            .ok_or_else(|| AppError::msg("MoE runtime missing"))?;
         let dma = rt.ring.get(slot)?.as_slice();
+        let expert_mib = plan.read_len / (1024 * 1024) + 1;
         let mlp = materialize_expert_mlp(plan, dma, &self.device, use_gelu)?;
         // MUL_MAT_ID-style: keep Top-K expert weights in VRAM (unpinned LRU).
         mlp.warm_expert_gpu(&self.compute);
+        if self.expert_cache.will_grow() {
+            // Memory pressure is often transient: skip growing now, retry on the next miss.
+            if let Some(reason) = crate::sysmem::exhaustion_reason(expert_mib) {
+                if !self.expert_cache.low_mem_warned {
+                    self.expert_cache.low_mem_warned = true;
+                    let (fill, _, _, _) = self.expert_cache.snapshot();
+                    eprintln!(
+                        "\nmemory: host RAM is nearly exhausted ({reason}) — expert cache paused at {fill}, resumes when memory frees up"
+                    );
+                }
+                return Ok(mlp);
+            }
+        }
         self.expert_cache.insert(key, mlp.clone_handles());
         Ok(mlp)
     }
@@ -1482,7 +1805,6 @@ impl HybridEngine {
         layer_idx: usize,
         layer: &LayerLive,
         x: &Tensor,
-        mask: Option<&Tensor>,
         index_pos: usize,
     ) -> Result<Tensor> {
         let (b_sz, seq_len, _n_embd) = x.dims3()?;
@@ -1605,7 +1927,7 @@ impl HybridEngine {
             rope_dims,
         )?;
 
-        let (mut k, mut v) = match &self.kv_cache[layer_idx] {
+        let (k, v) = match &self.kv_cache[layer_idx] {
             None => (k, v),
             Some((_kc, _vc)) if index_pos == 0 => (k, v),
             Some((kc, vc)) => {
@@ -1615,16 +1937,24 @@ impl HybridEngine {
             }
         };
 
-        // Gemma 3 local layers: keep only the last `window` KV positions.
-        if sliding && window > 0 {
-            let kv_len = k.dim(2)?;
-            if kv_len > window {
-                let start = kv_len - window;
-                k = k.narrow(2, start, window)?;
-                v = v.narrow(2, start, window)?;
-            }
+        // Attend over everything held; the mask enforces causality and the sliding
+        // window using absolute positions (cache may start after position 0).
+        let kv_len = k.dim(2)?;
+        let query_offset = kv_len.checked_sub(seq_len).ok_or_else(|| {
+            AppError::msg(format!("layer {layer_idx}: kv_len {kv_len} < seq_len {seq_len}"))
+        })?;
+        let layer_window = if sliding { window } else { 0 };
+        let mask = self.attn_mask(seq_len, query_offset, layer_window)?;
+
+        // Sliding layers: retain window + slack positions (slack allows rollback).
+        let retain = window.saturating_add(SLIDING_KV_SLACK);
+        if sliding && window > 0 && kv_len > retain {
+            let start = kv_len - retain;
+            self.kv_cache[layer_idx] =
+                Some((k.narrow(2, start, retain)?, v.narrow(2, start, retain)?));
+        } else {
+            self.kv_cache[layer_idx] = Some((k.clone(), v.clone()));
         }
-        self.kv_cache[layer_idx] = Some((k.clone(), v.clone()));
 
         let k = repeat_kv(k, n_head / n_kv.max(1))?;
         let v = repeat_kv(v, n_head / n_kv.max(1))?;
@@ -1640,7 +1970,7 @@ impl HybridEngine {
         }
         let att = match mask {
             None => att,
-            Some(m) => {
+            Some(ref m) => {
                 let m = m.broadcast_as(att.shape())?;
                 let on_true = self.neg_inf.broadcast_as(att.shape())?;
                 m.where_cond(&on_true, &att)?
@@ -1657,34 +1987,26 @@ impl HybridEngine {
         qmm(&self.compute, &layer.wo, lora.and_then(|l| l.o.as_ref()), &y)
     }
 
-    fn mask_for_layer(&mut self, layer_idx: usize, t: usize) -> Result<Tensor> {
-        let window = if self.map.layer_sliding(layer_idx) {
-            self.map.sliding_window.unwrap_or(0)
-        } else {
-            0
-        };
-        self.mask(t, window)
-    }
-
-    /// Causal mask; when `window > 0`, also mask keys outside the sliding window.
-    /// Mask value `1` means "masked out" (filled with -inf).
-    fn mask(&mut self, t: usize, window: usize) -> Result<Tensor> {
-        let key = (t, window);
-        if let Some(m) = self.masks.get(&key) {
-            return Ok(m.clone());
+    /// Causal (+ optional sliding-window) mask of shape `(t, query_offset + t)`.
+    ///
+    /// Query row `a` sits at key index `query_offset + a`. Value `1` = masked (-inf).
+    /// Returns `None` when nothing would be masked (plain decode step).
+    fn attn_mask(&mut self, t: usize, query_offset: usize, window: usize) -> Result<Option<Tensor>> {
+        if !mask_needed(t, query_offset, window) {
+            return Ok(None);
         }
-        let mask: Vec<_> = (0..t)
-            .flat_map(|i| {
-                (0..t).map(move |j| {
-                    let future = j > i;
-                    let out_of_window = window > 0 && i >= window && j + window <= i;
-                    u8::from(future || out_of_window)
-                })
-            })
-            .collect();
-        let mask = Tensor::from_slice(&mask, (t, t), &self.device)?;
+        let key = (t, query_offset, window);
+        if let Some(m) = self.masks.get(&key) {
+            return Ok(Some(m.clone()));
+        }
+        let kv_len = query_offset + t;
+        let data = build_mask(t, query_offset, window);
+        let mask = Tensor::from_slice(&data, (t, kv_len), &self.device)?;
+        if self.masks.len() >= MASK_CACHE_MAX {
+            self.masks.clear();
+        }
         self.masks.insert(key, mask.clone());
-        Ok(mask)
+        Ok(Some(mask))
     }
 
     /// I/O wait vs compute ratio — >1 means still I/O bound.
@@ -2109,6 +2431,42 @@ fn read_tensor_from_file(
     )?)
 }
 
+/// Rows dequantized per chunk in [`dequantize_rows_f16`] (bounds the f32 scratch).
+const DEQUANT_CHUNK_ROWS: usize = 4096;
+
+/// Dequantize a 2-D `[rows, cols]` QTensor to F16 chunk by chunk.
+///
+/// Candle's CPU `dequantize_f16` materializes the full F32 tensor first (2× the F16
+/// size); for a 262k-vocab embedding that transient alone is ~3 GiB.
+fn dequantize_rows_f16(q: &QTensor, device: &Device) -> Result<Tensor> {
+    let dims = q.shape().dims().to_vec();
+    let [rows, cols] = dims.as_slice() else {
+        return Ok(q.dequantize(device)?.to_dtype(DType::F16)?);
+    };
+    let (rows, cols) = (*rows, *cols);
+    let dtype = q.dtype();
+    let block = dtype.block_size();
+    if rows == 0 || block == 0 || cols % block != 0 {
+        return Ok(q.dequantize(device)?.to_dtype(DType::F16)?);
+    }
+    let bytes_per_row = cols / block * dtype.type_size();
+    let raw = q.data()?;
+    if raw.len() != rows * bytes_per_row {
+        return Ok(q.dequantize(device)?.to_dtype(DType::F16)?);
+    }
+    let dst = Tensor::zeros((rows, cols), DType::F16, device)?;
+    let mut start = 0usize;
+    while start < rows {
+        let n = DEQUANT_CHUNK_ROWS.min(rows - start);
+        let bytes = &raw[start * bytes_per_row..(start + n) * bytes_per_row];
+        let chunk_q = ggml_file::qtensor_from_ggml(dtype, bytes, vec![n, cols], device)?;
+        let chunk = chunk_q.dequantize(device)?.to_dtype(DType::F16)?;
+        dst.slice_set(&chunk, 0, start)?;
+        start += n;
+    }
+    Ok(dst)
+}
+
 fn precompute_rope(head_dim: usize, freq_base: f32, device: &Device) -> Result<(Tensor, Tensor)> {
     let theta: Vec<_> = (0..head_dim)
         .step_by(2)
@@ -2215,4 +2573,114 @@ fn prepare_logits(logits: Tensor) -> Result<Tensor> {
         logits = logits.get(last)?;
     }
     Ok(logits.clamp(-100.0, 100.0)?)
+}
+
+/// Whether any key must be masked for `t` queries ending at the last key.
+fn mask_needed(t: usize, query_offset: usize, window: usize) -> bool {
+    if t > 1 {
+        return true;
+    }
+    // Single query at key index `query_offset`: only the window can mask key 0.
+    window > 0 && query_offset >= window
+}
+
+/// Row-major `(t, query_offset + t)` mask; `1` = masked.
+fn build_mask(t: usize, query_offset: usize, window: usize) -> Vec<u8> {
+    let kv_len = query_offset + t;
+    let mut data = Vec::with_capacity(t * kv_len);
+    for a in 0..t {
+        let q = query_offset + a;
+        for b in 0..kv_len {
+            let future = b > q;
+            let out_of_window = window > 0 && b + window <= q;
+            data.push(u8::from(future || out_of_window));
+        }
+    }
+    data
+}
+
+fn logits_to_vec(logits: &Tensor) -> Result<Vec<f32>> {
+    Ok(logits.to_dtype(DType::F32)?.to_vec1::<f32>()?)
+}
+
+fn emit_token(
+    tokenizer: &Tokenizer,
+    token: u32,
+    generated: &mut String,
+    on_token: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let piece = tokenizer
+        .decode(&[token], true)
+        .map_err(|e| AppError::msg(format!("decode: {e}")))?;
+    on_token(&piece)?;
+    generated.push_str(&piece);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefill_mask_matches_square_causal() {
+        // offset 0 → classic lower-triangular causal mask.
+        let m = build_mask(3, 0, 0);
+        assert_eq!(m, vec![0, 1, 1, 0, 0, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn suffix_prefill_sees_cached_prefix() {
+        // 2 cached keys + 2 new queries: row0 → keys 0..=2, row1 → keys 0..=3.
+        let m = build_mask(2, 2, 0);
+        assert_eq!(m, vec![0, 0, 0, 1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn sliding_window_masks_old_keys() {
+        // single query at key 4, window 2 → only keys 3,4 visible.
+        assert!(mask_needed(1, 4, 2));
+        assert_eq!(build_mask(1, 4, 2), vec![1, 1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn decode_without_window_needs_no_mask() {
+        assert!(!mask_needed(1, 100, 0));
+        assert!(!mask_needed(1, 3, 8));
+        assert!(mask_needed(2, 0, 0));
+    }
+
+    #[test]
+    fn chunked_f16_dequant_matches_full() {
+        use candle_core::quantized::GgmlDType;
+        let device = Device::Cpu;
+        let rows = DEQUANT_CHUNK_ROWS + 37;
+        let cols = 256;
+        let src = Tensor::arange(0f32, (rows * cols) as f32, &device)
+            .unwrap()
+            .affine(1e-4, -10.0)
+            .unwrap()
+            .reshape((rows, cols))
+            .unwrap();
+        let q = QTensor::quantize(&src, GgmlDType::Q4K).unwrap();
+        let full = q.dequantize(&device).unwrap().to_dtype(DType::F16).unwrap();
+        let chunked = dequantize_rows_f16(&q, &device).unwrap();
+        assert_eq!(chunked.dims(), full.dims());
+        let diff = (chunked.to_dtype(DType::F32).unwrap() - full.to_dtype(DType::F32).unwrap())
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert_eq!(diff, 0.0);
+    }
+
+    #[test]
+    fn hybrid_arch_support() {
+        assert!(supports_architecture("llama"));
+        assert!(supports_architecture("Gemma3"));
+        assert!(!supports_architecture("qwen2"));
+        assert!(!supports_architecture("phi3"));
+    }
 }

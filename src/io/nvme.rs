@@ -190,6 +190,111 @@ impl AsyncNvmeReader {
         Ok((flight.slot, got))
     }
 
+    /// Max requests accepted by [`Self::read_batch`] (SQ/CQ depth).
+    pub fn batch_capacity(&self) -> usize {
+        RING_ENTRIES as usize
+    }
+
+    /// Submit several direct reads at once and block until all complete.
+    ///
+    /// Each request is `(buffer, file_offset, len)`; buffers are distinct, so the
+    /// NVMe queue sees them concurrently instead of one read per round trip.
+    pub fn read_batch(&mut self, reqs: Vec<(&mut PrefetchBuffer, u64, usize)>) -> Result<()> {
+        if let Some(f) = self.in_flight.as_ref() {
+            return Err(IoError::Busy(f.user_data));
+        }
+        if reqs.is_empty() {
+            return Ok(());
+        }
+        if reqs.len() > RING_ENTRIES as usize {
+            return Err(IoError::Io(std::io::Error::other(format!(
+                "read_batch: {} requests exceed ring depth {RING_ENTRIES}",
+                reqs.len()
+            ))));
+        }
+
+        // Validate everything before pushing any SQE: an early return after a push
+        // would leave a queued read pointing at a buffer we no longer borrow.
+        for (buf, offset, len) in reqs.iter() {
+            if *len > buf.capacity() {
+                return Err(IoError::BufferTooSmall(*len, buf.capacity()));
+            }
+            if offset % DIRECT_ALIGN as u64 != 0 {
+                return Err(IoError::Alignment(*offset as usize, DIRECT_ALIGN));
+            }
+            let transfer = align_up(*len, DIRECT_ALIGN);
+            if transfer > buf.capacity() {
+                return Err(IoError::BufferTooSmall(transfer, buf.capacity()));
+            }
+            if !is_aligned(buf.as_ptr(), DIRECT_ALIGN) {
+                return Err(IoError::Alignment(buf.as_ptr() as usize, DIRECT_ALIGN));
+            }
+        }
+
+        let mut expected: Vec<(u64, usize)> = Vec::with_capacity(reqs.len());
+        for (buf, offset, len) in reqs {
+            let transfer = align_up(len, DIRECT_ALIGN);
+            let ptr = buf.as_mut_ptr();
+            let user_data = self.next_user_data;
+            self.next_user_data = self.next_user_data.wrapping_add(1);
+            let sqe = opcode::Read::new(self.fd, ptr, transfer as u32)
+                .offset(offset)
+                .build()
+                .user_data(user_data);
+            // SAFETY: `ptr` points into `buf`'s live mmap for `transfer` bytes, and
+            // `buf` stays mutably borrowed until this function has reaped every CQE.
+            unsafe {
+                self.ring.submission().push(&sqe).map_err(|_entry| {
+                    IoError::UringSubmit(std::io::Error::other("io_uring submission queue full"))
+                })?;
+            }
+            buf.set_valid_len(len);
+            expected.push((user_data, transfer));
+        }
+
+        let total = expected.len();
+        self.ring
+            .submit_and_wait(total)
+            .map_err(IoError::UringSubmit)?;
+
+        let mut reaped = 0usize;
+        let mut first_err: Option<IoError> = None;
+        while reaped < total {
+            let next = self.ring.completion().next();
+            let Some(cqe) = next else {
+                // Not all CQEs visible yet; wait for the remainder.
+                self.ring
+                    .submit_and_wait(1)
+                    .map_err(IoError::UringSubmit)?;
+                continue;
+            };
+            reaped += 1;
+            let ud = cqe.user_data();
+            let res = cqe.result();
+            let Some(&(_, want)) = expected.iter().find(|(u, _)| *u == ud) else {
+                first_err.get_or_insert(IoError::Io(std::io::Error::other(format!(
+                    "read_batch: unexpected CQE user_data {ud}"
+                ))));
+                continue;
+            };
+            if res < 0 {
+                first_err.get_or_insert(IoError::ReadFailed(
+                    res,
+                    std::io::Error::from_raw_os_error(-res),
+                ));
+            } else if (res as usize) < want {
+                first_err.get_or_insert(IoError::ShortRead {
+                    expected: want,
+                    got: res as usize,
+                });
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     /// Returns `true` if a read is outstanding.
     #[inline]
     pub fn has_in_flight(&self) -> bool {
@@ -202,5 +307,51 @@ impl AsyncNvmeReader {
     #[allow(dead_code)] // public introspection API
     pub fn in_flight_slot(&self) -> Option<usize> {
         self.in_flight.as_ref().map(|f| f.slot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::prefetch::PrefetchRing;
+    use std::io::Write;
+
+    #[test]
+    fn read_batch_fills_each_buffer_from_its_offset() {
+        // tmpfs (/tmp) rejects O_DIRECT, so place the file under target/.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&dir).expect("create target dir");
+        let path = dir.join(format!("read_batch_test_{}.bin", std::process::id()));
+        let block = DIRECT_ALIGN * 2;
+        let n = 3usize;
+        {
+            let mut f = File::create(&path).expect("create test file");
+            for i in 0..n {
+                f.write_all(&vec![(i as u8) + 1; block]).expect("write");
+            }
+        }
+        let mut reader = match AsyncNvmeReader::open(&path) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                eprintln!("skip: O_DIRECT/io_uring unavailable: {e}");
+                return;
+            }
+        };
+        let mut ring = PrefetchRing::new_unlocked(block, n).expect("ring");
+        let reqs: Vec<_> = ring
+            .slots_mut()
+            .iter_mut()
+            .enumerate()
+            .map(|(i, buf)| (buf, ((n - 1 - i) * block) as u64, block - 7))
+            .collect();
+        let result = reader.read_batch(reqs);
+        let _ = std::fs::remove_file(&path);
+        result.expect("read_batch");
+        for (i, buf) in ring.slots_mut().iter().enumerate() {
+            let want = (n - 1 - i) as u8 + 1;
+            assert_eq!(buf.as_slice().len(), block - 7);
+            assert!(buf.as_slice().iter().all(|&b| b == want), "slot {i}");
+        }
     }
 }

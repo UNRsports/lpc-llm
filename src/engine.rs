@@ -3,7 +3,7 @@
 //! Supports the architectures used by the built-in catalog: llama/gemma/gemma2,
 //! qwen2, phi3 (via candle-transformers quantized backends).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use candle_core::quantized::gguf_file;
 use candle_core::{Device, Tensor};
@@ -32,13 +32,27 @@ impl Weights {
     }
 }
 
+/// Read `general.architecture` from a GGUF header (metadata only; no tensor data).
+pub fn read_architecture(path: impl AsRef<Path>) -> Result<String> {
+    let path = path.as_ref();
+    let mut file = std::fs::File::open(path)?;
+    let content = gguf_file::Content::read(&mut file)
+        .map_err(|e| AppError::msg(format!("GGUF read {}: {e}", path.display())))?;
+    let value = content
+        .metadata
+        .get("general.architecture")
+        .ok_or_else(|| AppError::msg("GGUF missing general.architecture"))?;
+    let arch = value
+        .to_string()
+        .map_err(|e| AppError::msg(format!("GGUF general.architecture: {e}")))?;
+    Ok(arch.to_ascii_lowercase())
+}
+
 pub struct Engine {
     weights: Weights,
     device: Device,
     architecture: String,
-    model_path: PathBuf,
     device_label: String,
-    compute: ComputeContext,
 }
 
 impl Engine {
@@ -95,9 +109,7 @@ impl Engine {
             weights,
             device,
             architecture,
-            model_path: path.to_path_buf(),
             device_label,
-            compute,
         })
     }
 
@@ -110,11 +122,10 @@ impl Engine {
     }
 
     /// Reload weights to clear KV cache between turns.
+    /// Weights stay resident; Candle's quantized llama / qwen2 / phi3 models drop
+    /// their KV cache on the next `forward(.., index_pos = 0)`, and every
+    /// [`Self::generate`] call starts at position 0, so no reload is needed.
     pub fn reset_state(&mut self) -> Result<()> {
-        let reloaded = Self::load(&self.model_path, self.compute.clone())?;
-        self.weights = reloaded.weights;
-        self.architecture = reloaded.architecture;
-        self.device_label = reloaded.device_label;
         Ok(())
     }
 

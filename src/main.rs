@@ -17,7 +17,9 @@ mod knowledge;
 mod progress;
 mod project_map;
 mod pull;
+mod spec;
 mod store;
+mod sysmem;
 mod train;
 mod user_adapt;
 
@@ -71,15 +73,16 @@ enum Commands {
         /// Pull without confirmation when missing
         #[arg(long)]
         pull: bool,
-        /// Stream layers via io_uring double-buffer prefetch
+        /// Force the hybrid (layer-streaming) path. Default: auto-selected from the
+        /// GGUF architecture (llama / mistral / mixtral / gemma* → hybrid).
         #[arg(long)]
         hybrid: bool,
-        /// Force hot (RAM-resident) layer count; default = derive from --ram-mib
+        /// Force hot (RAM-resident) layer count; default = derive from the RAM budget
         #[arg(long)]
         hot_layers: Option<usize>,
-        /// Soft RAM budget for hot layers + 2 prefetch slots (MiB)
-        #[arg(long, default_value_t = 4096)]
-        ram_mib: usize,
+        /// Soft RAM budget for weights + caches (MiB). Default: auto from MemAvailable.
+        #[arg(long)]
+        ram_mib: Option<usize>,
         /// Max new tokens for one complete answer (until end-of-turn).
         /// Tiny values are raised to a reply floor so measurement-style caps cannot
         /// leave mid-sentence answers; hard ceiling is 8192.
