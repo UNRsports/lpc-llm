@@ -121,6 +121,42 @@ Tuning levers (perceived impact):
 | Chunked continuation after answer ceiling | Medium | `--max-tokens` ceiling + REPL `/more` |
 | Chunk-size micro-tuning | Low | DMA window align at pack time, I/O wait EMA |
 
+#### Automatic RAM budget (no mode flags)
+
+Without `--ram-mib`, the starting budget is derived from the host at launch:
+
+| Source | Budget |
+|------|------|
+| `MemAvailable` | `MemAvailable` − max(2 GiB, 1/3) − 768 MiB runtime overhead (headroom becomes 1/2 while free swap < 10 %), floor 1 GiB |
+| cgroup v2 (`memory.high` / `memory.max` of the process cgroup and ancestors) | tightest room − 768 MiB − 256 MiB slack, when smaller than the above |
+
+When a cgroup caps the process (e.g. a terminal's per-tab memory monitoring), `run` prints the cap and a `systemd-run --user --scope -p MemoryHigh=infinity …` hint.
+
+#### Elastic memory governor (RAM + swap)
+
+The budget above is only a starting point. During generation, every 250 ms the governor reads `/proc/meminfo`, `/proc/pressure/memory` (PSI `some avg10`), `/proc/self/status` (`VmSwap`, `VmRSS`) and the cgroup room, then grows, holds, or gives RAM back.
+
+| Action | Condition | What happens |
+|------|------|------|
+| **Grow** | stalls < 2 %, none of our pages newly swapped, and `MemAvailable` ≥ floor + 512 MiB (free swap ≥ 25 %) or floor + 4 GiB (less swap room) | re-pin streamed layers first (between forwards), then raise the expert-cache capacity by 32 when the cache is full |
+| **Shed (hard, immediate)** | cgroup room < 256 MiB, or our `VmSwap` grew ≥ 64 MiB since the last check | evict LRU experts, cap the cache at its new size, then unpin top hot layers (between forwards) if still short |
+| **Shed (soft)** | `MemAvailable` < floor (2 GiB; 4 GiB while free swap < 10 %), or stalls ≥ 10 % | same as above, but rate-limited and stopped when futile (see below) |
+
+- Floor: free swap below 10 % of `SwapTotal` is left to other apps (up to 90 % of swap may be used).
+- After any shed, growth and soft sheds pause for 10 s (PSI `avg10` lags).
+- If freeing cache did not raise `MemAvailable` by at least a quarter of the freed amount (e.g. swap held by other apps), soft sheds stop until the system is no longer short.
+- Expert-cache inserts are skipped (not frozen) while `MemAvailable` is below the floor; they resume automatically.
+- Each turn's bench output adds `[bench] memory governor: expert cache F/C (+N grow steps, M sheds), hot layers H (+R / -U)` when the governor acted.
+
+#### CPU prefill and MoE expert loading
+
+- **Tiled quantized matmul** (`src/device/tiled.rs`): weights split into 128-row tiles run in parallel (rayon) for 4–63 rows; ≥ 64 rows dequantize 512-row groups and use an f32 GEMM. Results match Candle (tests).
+- **Batched expert reads**: missing experts of a layer are read with one io_uring submission (`read_batch`, O_DIRECT) instead of one read each.
+- **Pipelined MoE during prefill**: a reader thread loads and materializes missing experts while cached experts are computed; decode keeps the simpler path.
+- Per-turn `[bench] prefill breakdown: attn … router+shared … expert load … expert compute … combine …`.
+
+Reference (ThinkPad X13 Gen1, Ryzen 5 PRO 4650U, 32 GB, CPU only, gemma4:26b-a4b Q4_K_M): decode ≈ 3.7 tok/s with all 30 layers pinned and the expert cache grown to ≈ 2,500 experts (≈ 99 % hits, no swap use); 466-token prefill ≈ 28 s (≈ 16.6 tok/s).
+
 ### Data layout (module separation)
 
 **Runtime state** (from `config_lpcllm` / XDG — outside the git repo):
@@ -479,7 +515,7 @@ lpc-llm io --help
 | `--pull` | off | Pull without prompt if missing |
 | `--hybrid` | auto (llama / mistral / mixtral / gemma* → hybrid; qwen2 / phi3 → eager) | Force layer-streaming inference |
 | `--hot-layers N` | auto | Force number of RAM-resident layers |
-| `--ram-mib N` | auto (`MemAvailable` − max(1.5 GiB, 1/8)) | Soft budget for weights + caches (MiB) |
+| `--ram-mib N` | auto (`MemAvailable` − max(2 GiB, 1/3) − 768 MiB, cgroup-aware; adjusted during generation) | Initial soft budget for weights + caches (MiB) |
 
 No flags are needed for speed: the hybrid path reuses the K/V of the unchanged conversation prefix across turns and runs self-tuning n-gram speculative decoding (distribution-preserving; pauses itself when it does not beat plain decode). The eager path no longer reloads weights between turns.
 | `--max-tokens N` | 2048 | Complete-answer budget until end-of-turn (floor 2048, ceiling 8192); `/more` only if the ceiling is hit |
@@ -513,6 +549,8 @@ No flags are needed for speed: the hybrid path reuses the K/V of the unchanged c
 | Downloads every time | Check `~/.local/share/lpc-llm/blobs`. Migrating from old `~/.local/share/l3m`: rename / symlink |
 | Pack is slow | First run only. Delete `cache/packs/<model>/` to regenerate (e.g. after expert-pack version bump) |
 | `gemma4` prefill takes minutes | Use **release** build; first turn warms expert RAM/VRAM cache — later turns are much faster |
+| Budget stuck near 1024 MiB, very slow | The terminal (e.g. Konsole memory monitoring) sets a cgroup `memory.high`. Turn monitoring off and reopen the terminal; check the cgroup cap printed by `run` |
+| Swap stays full and the cache does not grow | Other apps' pages remain in swap. With enough `MemAvailable` the cache still grows above floor + 4 GiB. To fully reset: `sudo swapoff /dev/zram0 && sudo systemctl start dev-zram0.swap` |
 | GPU looks unused | Vulkan accelerates **Q4_K/Q6_K already in VRAM**; cold experts / other dtypes / Softmax stay on CPU until warmed |
 | `unsupported dtype for rmsnorm F16` | Fixed on current main (activations cast to F32); rebuild |
 | `cos has to be contiguous in rope` | Fixed on current main; rebuild |
@@ -680,6 +718,42 @@ Ollama に依存しない、**純 Rust のローカル LLM プレイヤー**で�
 | **`cargo build --release`** | **非常に大** | debug だと MoE prefill が分単位になりやすい |
 | トークン天井後の続き生成 | 中 | `--max-tokens` 天井 + REPL `/more` |
 | チャンクサイズ微調整 | 小 | pack 時の DMA 窓アライン、I/O wait EMA |
+
+#### RAM 予算の自動決定（モード指定なし）
+
+`--ram-mib` を省略すると、起動時のホスト状態から初期予算を決めます。
+
+| 情報源 | 予算 |
+|------|------|
+| `MemAvailable` | `MemAvailable` − max(2 GiB, 1/3) − 実行時オーバーヘッド 768 MiB（空きスワップ 10 % 未満のときは余裕を 1/2 に拡大）、下限 1 GiB |
+| cgroup v2（自プロセスの cgroup と祖先の `memory.high` / `memory.max`） | 最も厳しい残り − 768 MiB − 256 MiB（上より小さいとき） |
+
+cgroup で上限がかかっている場合（端末のタブごとのメモリ監視など）は、`run` が上限値と `systemd-run --user --scope -p MemoryHigh=infinity …` のヒントを表示します。
+
+#### メモリの自動調整（RAM とスワップを柔軟に使う）
+
+上の予算は出発点にすぎません。生成中は 250 ms ごとに `/proc/meminfo`、`/proc/pressure/memory`（PSI `some avg10`）、`/proc/self/status`（`VmSwap`・`VmRSS`）、cgroup の残りを読み、広げる・維持・返すを判断します。
+
+| 動作 | 条件 | 内容 |
+|------|------|------|
+| **広げる** | メモリ待ち < 2 %、自分のデータが新たにスワップに出ていない、かつ `MemAvailable` ≥ 最低ライン + 512 MiB（空きスワップ 25 % 以上）または最低ライン + 4 GiB（スワップに余裕がないとき） | 外した層があれば先に RAM へ戻し（forward の合間）、Expert キャッシュが満杯なら上限を 32 引き上げる |
+| **返す（即時）** | cgroup の残り < 256 MiB、または自分の `VmSwap` が前回から 64 MiB 以上増えた | 古い Expert から捨ててキャッシュ上限をその大きさに下げ、まだ足りなければ上位のホット層を外す（forward の合間） |
+| **返す（控えめ）** | `MemAvailable` < 最低ライン（2 GiB、空きスワップ 10 % 未満なら 4 GiB）、またはメモリ待ち ≥ 10 % | 内容は同じ。ただし頻度を制限し、効果がなければ止める（下記） |
+
+- 最低ライン: `SwapTotal` の 10 % 分の空きスワップは他のアプリ用に残す（スワップは 90 % まで使用可）。
+- 返したあと 10 秒間は、広げる動作と控えめな返却を止める（PSI `avg10` は 10 秒平均で遅れるため）。
+- キャッシュを捨てても `MemAvailable` が解放量の 1/4 も増えなかった場合（他アプリのデータがスワップを占めているときなど）、メモリ不足が解消するまで控えめな返却を止める。
+- `MemAvailable` が最低ラインを下回っている間は Expert キャッシュへの追加を見送る（固定はせず、空けば自動で再開）。
+- 調整が働いたターンは `[bench] memory governor: expert cache F/C (+N grow steps, M sheds), hot layers H (+R / -U)` を表示する。
+
+#### CPU の prefill と MoE Expert 読み込み
+
+- **タイル分割の量子化行列積**（`src/device/tiled.rs`）: 4〜63 行は重みを 128 行ずつのタイルに分けて並列計算（rayon）。64 行以上は 512 行ずつ f32 に戻して GEMM。結果は Candle と一致（テストで確認）。
+- **Expert のまとめ読み**: 層ごとに足りない Expert を、1 回の io_uring 発行（`read_batch`、O_DIRECT）でまとめて読む。
+- **prefill 中の MoE パイプライン**: キャッシュ済み Expert を計算している間に、読み込み用スレッドが足りない Expert を読み込み・展開する。デコードは従来の経路。
+- ターンごとに `[bench] prefill breakdown: attn … router+shared … expert load … expert compute … combine …` を表示。
+
+参考値（ThinkPad X13 Gen1、Ryzen 5 PRO 4650U、32 GB、CPU のみ、gemma4:26b-a4b Q4_K_M）: 30 層すべて RAM 固定、Expert キャッシュが約 2,500 まで拡大（ヒット率約 99 %、スワップ使用なし）の状態でデコード約 3.7 tok/s。466 トークンの prefill は約 28 秒（約 16.6 tok/s）。
 
 ### データレイアウト（モジュール分離）
 
@@ -1015,7 +1089,7 @@ lpc-llm io --help
 | `--pull` | off | 未導入なら確認なしで pull |
 | `--hybrid` | 自動（llama / mistral / mixtral / gemma* → hybrid、qwen2 / phi3 → eager） | 層ストリーミング推論を強制 |
 | `--hot-layers N` | 自動 | RAM 常駐層数を強制 |
-| `--ram-mib N` | 自動（`MemAvailable` − max(1.5 GiB, 1/8)） | 重み + キャッシュのソフト予算 (MiB) |
+| `--ram-mib N` | 自動（`MemAvailable` − max(2 GiB, 1/3) − 768 MiB、cgroup 上限も考慮。生成中は自動調整） | 重み + キャッシュの初期ソフト予算 (MiB) |
 
 速度のためのフラグ指定は不要です。hybrid 経路は会話の変化していない先頭部分の K/V をターン間で再利用し、自己調整型の n-gram 投機的デコーディング（出力分布は不変。通常デコードより速くならない場合は自動で休止）を行います。eager 経路はターンごとの重み再ロードを行いません。
 | `--max-tokens N` | 2048 | end-of-turn までの回答予算（下限 2048・上限 8192）；天井到達時のみ `/more` |
@@ -1049,6 +1123,8 @@ lpc-llm io --help
 | 毎回ダウンロードされる | `~/.local/share/lpc-llm/blobs` を確認。旧 `~/.local/share/l3m` から移行する場合は rename / symlink |
 | pack が遅い | 初回のみ。`cache/packs/<model>/` を消せば再生成（Expert pack 版上げ後など） |
 | `gemma4` の prefill が分単位 | **release** ビルドを使う。1 通目で Expert RAM/VRAM を暖機し、2 通目以降が速い |
+| 予算が 1024 MiB 前後に張り付き極端に遅い | 端末（Konsole のメモリ監視など）が cgroup の `memory.high` を設定している。監視を切って端末を開き直す。`run` の表示する cgroup 上限を確認 |
+| スワップが埋まったままでキャッシュが広がらない | 他アプリのページがスワップに残っている状態。使える RAM が十分なら最低ライン + 4 GiB を超えた分だけ広がる。完全に戻すには `sudo swapoff /dev/zram0 && sudo systemctl start dev-zram0.swap` |
 | GPU が使われないように見える | Vulkan は **VRAM 上の Q4_K/Q6_K** を加速。コールド Expert / 他 dtype / Softmax は warm まで CPU |
 | `unsupported dtype for rmsnorm F16` | 現行ソースで修正済（活性化を F32 化）。再ビルド |
 | `cos has to be contiguous in rope` | 現行ソースで修正済。再ビルド |
