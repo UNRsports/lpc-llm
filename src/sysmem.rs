@@ -33,13 +33,166 @@ fn swap_mib() -> Option<(usize, usize)> {
     Some((total, free))
 }
 
-/// Swap (often in-RAM zram) is nearly full, so the kernel has nowhere left to
-/// page anonymous memory and starts thrashing file pages instead.
-fn swap_exhausted() -> bool {
+/// Free swap below `SwapTotal / SWAP_RESERVE_DIVISOR` is left to other apps
+/// (up to 90 % of swap may be used while the kernel pages out cold data).
+const SWAP_RESERVE_DIVISOR: usize = 10;
+
+/// Swap (often in-RAM zram) is down to the share reserved for other apps: the
+/// inference process must not push the system any further into swap.
+fn swap_low() -> bool {
     match swap_mib() {
-        Some((total, free)) => total > 0 && free < total / 10,
+        Some((total, free)) => is_swap_low(total, free),
         None => false,
     }
+}
+
+fn is_swap_low(total_mib: usize, free_mib: usize) -> bool {
+    total_mib > 0 && free_mib < total_mib / SWAP_RESERVE_DIVISOR
+}
+
+/// MemAvailable that must stay free right now (doubled while swap is low).
+fn required_available_mib(swap_is_low: bool) -> usize {
+    if swap_is_low {
+        MIN_HEADROOM_MIB * 2
+    } else {
+        MIN_HEADROOM_MIB
+    }
+}
+
+/// Memory-pressure stall share (`some avg10`, %) above which we give RAM back.
+const PSI_SHED_PERCENT: f32 = 10.0;
+/// Stall share below which the system is calm enough to let caches grow.
+const PSI_CALM_PERCENT: f32 = 2.0;
+/// Growth of our own swapped-out pages (MiB per check) that triggers shedding:
+/// a cached expert sitting in swap is slower than re-reading it from NVMe.
+const SELF_SWAP_SHED_MIB: usize = 64;
+/// Extra MemAvailable (beyond the floor) required before caches may grow.
+const GROW_MARGIN_MIB: usize = 512;
+/// Caches may grow only while free swap is at least `SwapTotal / this`: growth
+/// pushes other apps' cold pages into swap, so stop well before the reserve.
+const GROW_SWAP_FREE_DIVISOR: usize = 4;
+/// Without that swap room, caches may still grow while MemAvailable exceeds the
+/// floor by this much: swap can no longer absorb a sudden demand, so the
+/// cushion has to be real free RAM.
+const GROW_MARGIN_NO_SWAP_MIB: usize = 4096;
+
+/// One snapshot of the signals the memory governor acts on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemSignals {
+    pub avail_mib: usize,
+    pub swap_total_mib: usize,
+    pub swap_free_mib: usize,
+    /// `/proc/pressure/memory` `some avg10` (0 when PSI is unavailable).
+    pub psi_some_avg10: f32,
+    /// This process's swapped-out memory (`VmSwap`).
+    pub self_swap_mib: usize,
+    /// This process's resident memory (`VmRSS`).
+    pub self_rss_mib: usize,
+    /// Free room under the tightest cgroup memory limit, if any.
+    pub cgroup_room_mib: Option<usize>,
+}
+
+/// What the inference process should do with its elastic memory (expert cache,
+/// hot layers) right now.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MemAction {
+    /// Calm system with spare RAM: caches may grow.
+    Grow,
+    Hold,
+    /// Give back about this many MiB, for the stated reason. `soft` sheds
+    /// (stall average, MemAvailable) may not be relieved by our freeing at all —
+    /// e.g. swap held by other apps — so callers rate-limit them and stop when
+    /// they prove futile. Hard sheds (our pages swapped, cgroup limit) always act.
+    Shed {
+        mib: usize,
+        reason: String,
+        soft: bool,
+    },
+}
+
+pub fn read_signals() -> Option<MemSignals> {
+    let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
+    let avail_mib = parse_field_mib(&meminfo, "MemAvailable:")?;
+    let swap_total_mib = parse_field_mib(&meminfo, "SwapTotal:").unwrap_or(0);
+    let swap_free_mib = parse_field_mib(&meminfo, "SwapFree:").unwrap_or(0);
+    let psi_some_avg10 = fs::read_to_string("/proc/pressure/memory")
+        .ok()
+        .and_then(|t| parse_psi_some_avg10(&t))
+        .unwrap_or(0.0);
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let self_swap_mib = parse_field_mib(&status, "VmSwap:").unwrap_or(0);
+    let self_rss_mib = parse_field_mib(&status, "VmRSS:").unwrap_or(0);
+    let cgroup_room_mib = cgroup_limit().map(|c| c.room_mib);
+    Some(MemSignals {
+        avail_mib,
+        swap_total_mib,
+        swap_free_mib,
+        psi_some_avg10,
+        self_swap_mib,
+        self_rss_mib,
+        cgroup_room_mib,
+    })
+}
+
+/// `some avg10=5.38 avg60=…` → 5.38
+fn parse_psi_some_avg10(text: &str) -> Option<f32> {
+    let line = text.lines().find(|l| l.starts_with("some "))?;
+    let field = line.split_whitespace().find(|f| f.starts_with("avg10="))?;
+    field.trim_start_matches("avg10=").parse::<f32>().ok()
+}
+
+/// Decide grow / hold / shed from the current signals and our previous `VmSwap`.
+pub fn decide(s: &MemSignals, prev_self_swap_mib: usize) -> MemAction {
+    if let Some(room) = s.cgroup_room_mib {
+        if room < CGROUP_SLACK_MIB {
+            return MemAction::Shed {
+                mib: CGROUP_SLACK_MIB - room,
+                reason: format!("cgroup limit has {room} MiB free"),
+                soft: false,
+            };
+        }
+    }
+    let low = is_swap_low(s.swap_total_mib, s.swap_free_mib);
+    let required = required_available_mib(low);
+    if s.avail_mib < required {
+        let note = if low {
+            format!(", swap free {}/{} MiB", s.swap_free_mib, s.swap_total_mib)
+        } else {
+            String::new()
+        };
+        return MemAction::Shed {
+            mib: required - s.avail_mib,
+            reason: format!("MemAvailable {} MiB < {required} MiB{note}", s.avail_mib),
+            soft: true,
+        };
+    }
+    let self_swap_growth = s.self_swap_mib.saturating_sub(prev_self_swap_mib);
+    if self_swap_growth >= SELF_SWAP_SHED_MIB {
+        return MemAction::Shed {
+            mib: self_swap_growth,
+            reason: format!("{self_swap_growth} MiB of our cache was swapped out"),
+            soft: false,
+        };
+    }
+    if s.psi_some_avg10 >= PSI_SHED_PERCENT {
+        return MemAction::Shed {
+            mib: MIN_HEADROOM_MIB / 4,
+            reason: format!("memory pressure stalls {:.1}%", s.psi_some_avg10),
+            soft: true,
+        };
+    }
+    let swap_roomy = s.swap_total_mib == 0
+        || s.swap_free_mib >= s.swap_total_mib / GROW_SWAP_FREE_DIVISOR;
+    let margin = if swap_roomy {
+        GROW_MARGIN_MIB
+    } else {
+        GROW_MARGIN_NO_SWAP_MIB
+    };
+    let calm = s.psi_some_avg10 < PSI_CALM_PERCENT && self_swap_growth == 0;
+    if calm && s.avail_mib >= required + margin {
+        return MemAction::Grow;
+    }
+    MemAction::Hold
 }
 
 fn parse_field_mib(meminfo: &str, field: &str) -> Option<usize> {
@@ -162,16 +315,12 @@ pub fn exhaustion_reason(need_mib: usize) -> Option<String> {
             ));
         }
     }
-    let swap_full = swap_exhausted();
-    let headroom = if swap_full {
-        MIN_HEADROOM_MIB * 2
-    } else {
-        MIN_HEADROOM_MIB
-    };
+    let swap_is_low = swap_low();
+    let headroom = required_available_mib(swap_is_low);
     match available_mib() {
         Some(avail) if avail < need_mib.saturating_add(headroom) => Some(format!(
             "MemAvailable {avail} MiB < need {need_mib} MiB + headroom {headroom} MiB{}",
-            if swap_full { " (swap nearly full)" } else { "" }
+            if swap_is_low { " (swap reserve for other apps reached)" } else { "" }
         )),
         _ => None,
     }
@@ -194,7 +343,7 @@ pub struct AutoBudget {
 /// capped to fit under this process's cgroup memory limit.
 pub fn auto_ram_budget() -> AutoBudget {
     let host = match available_mib() {
-        Some(avail) => budget_from_available(avail, swap_exhausted()),
+        Some(avail) => budget_from_available(avail, swap_low()),
         None => FALLBACK_BUDGET_MIB,
     };
     match cgroup_limit() {
@@ -226,8 +375,8 @@ fn budget_from_cgroup_room(room_mib: usize) -> usize {
         .max(MIN_BUDGET_MIB)
 }
 
-fn budget_from_available(avail_mib: usize, swap_exhausted: bool) -> usize {
-    let divisor = if swap_exhausted { 2 } else { 3 };
+fn budget_from_available(avail_mib: usize, swap_is_low: bool) -> usize {
+    let divisor = if swap_is_low { 2 } else { 3 };
     let headroom = (avail_mib / divisor).max(MIN_HEADROOM_MIB);
     avail_mib
         .saturating_sub(headroom)
@@ -256,6 +405,75 @@ mod tests {
         assert_eq!(budget_from_available(4096, false), 4096 - 2048 - 768);
         assert_eq!(budget_from_available(1000, false), MIN_BUDGET_MIB);
         assert_eq!(budget_from_available(12000, true), 12000 - 6000 - 768);
+    }
+
+    fn calm() -> MemSignals {
+        MemSignals {
+            avail_mib: 8000,
+            swap_total_mib: 8192,
+            swap_free_mib: 8192,
+            psi_some_avg10: 0.0,
+            self_swap_mib: 0,
+            self_rss_mib: 0,
+            cgroup_room_mib: None,
+        }
+    }
+
+    #[test]
+    fn governor_grows_when_calm_and_sheds_on_pressure() {
+        assert_eq!(decide(&calm(), 0), MemAction::Grow);
+
+        let mut s = calm();
+        s.psi_some_avg10 = 5.0;
+        assert_eq!(decide(&s, 0), MemAction::Hold);
+        s.psi_some_avg10 = 12.0;
+        assert!(matches!(decide(&s, 0), MemAction::Shed { .. }));
+
+        let mut s = calm();
+        s.self_swap_mib = 100;
+        assert!(matches!(decide(&s, 0), MemAction::Shed { mib: 100, .. }));
+        assert_eq!(decide(&s, 100), MemAction::Grow);
+
+        let mut s = calm();
+        s.avail_mib = 1500;
+        assert!(matches!(decide(&s, 0), MemAction::Shed { mib: 548, .. }));
+
+        let mut s = calm();
+        s.swap_free_mib = 2048;
+        assert_eq!(decide(&s, 0), MemAction::Grow);
+        s.swap_free_mib = 2047;
+        assert_eq!(decide(&s, 0), MemAction::Grow);
+        s.avail_mib = 2048 + 4095;
+        assert_eq!(decide(&s, 0), MemAction::Hold);
+        s.swap_free_mib = 500;
+        s.avail_mib = 4096 + 4096;
+        assert_eq!(decide(&s, 0), MemAction::Grow);
+        s.avail_mib = 4096 + 4095;
+        assert_eq!(decide(&s, 0), MemAction::Hold);
+        s.avail_mib = 8000;
+        s.avail_mib = 3000;
+        assert!(matches!(decide(&s, 0), MemAction::Shed { mib: 1096, .. }));
+
+        let mut s = calm();
+        s.cgroup_room_mib = Some(100);
+        assert!(matches!(decide(&s, 0), MemAction::Shed { mib: 156, .. }));
+    }
+
+    #[test]
+    fn parses_psi_line() {
+        let text = "some avg10=5.38 avg60=11.90 avg300=5.07 total=1\nfull avg10=5.08 avg60=1 avg300=1 total=1\n";
+        assert_eq!(parse_psi_some_avg10(text), Some(5.38));
+        assert_eq!(parse_psi_some_avg10(""), None);
+    }
+
+    #[test]
+    fn swap_reserve_is_a_tenth() {
+        assert!(!is_swap_low(8190, 8190));
+        assert!(!is_swap_low(8190, 819));
+        assert!(is_swap_low(8190, 818));
+        assert!(!is_swap_low(0, 0));
+        assert_eq!(required_available_mib(false), MIN_HEADROOM_MIB);
+        assert_eq!(required_available_mib(true), MIN_HEADROOM_MIB * 2);
     }
 
     #[test]

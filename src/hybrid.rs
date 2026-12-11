@@ -139,6 +139,40 @@ impl Mlp {
     }
 }
 
+/// Minimum spacing of host-memory pressure checks during inference.
+const MEM_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Tokens per forward from which expert NVMe reads are overlapped with compute.
+const PIPELINE_MIN_TOKENS: usize = 2;
+
+/// After giving RAM back, pause growth and stall-driven sheds this long (the
+/// kernel's stall average spans 10 s).
+const SHED_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Expert-cache capacity added per calm governor check (≈130 MiB of Q4 experts).
+const CACHE_GROW_STEP: usize = 32;
+
+/// Memory-governor activity counters (reset after each bench report).
+#[derive(Debug, Default, Clone, Copy)]
+struct GovernorStats {
+    grow_steps: usize,
+    shed_events: usize,
+    layers_repinned: usize,
+    layers_unpinned: usize,
+}
+
+/// Wall-time breakdown of one prefill forward (seconds).
+#[derive(Debug, Default, Clone, Copy)]
+struct PrefillProfile {
+    attn: f64,
+    /// Q/K/V/O projections (subset of `attn`).
+    attn_proj: f64,
+    router_shared: f64,
+    expert_load: f64,
+    expert_compute: f64,
+    combine: f64,
+}
+
 /// RAM LRU of materialized MoE experts — avoids re-reading `experts.pack` every token.
 struct ExpertLru {
     map: HashMap<(usize, usize), Mlp>,
@@ -191,6 +225,30 @@ impl ExpertLru {
         }
         self.order.push_back(key);
         self.map.get(&key).map(|m| m.clone_handles())
+    }
+
+    /// Allow `step` more entries, never beyond `max`.
+    fn raise_capacity(&mut self, step: usize, max: usize) {
+        self.capacity = self.capacity.saturating_add(step).min(max.max(1));
+    }
+
+    /// Stop growing at the current fill (inserts evict from here on).
+    fn cap_at_current(&mut self) {
+        self.capacity = self.map.len().max(1);
+    }
+
+    /// Drop up to `count` least-recently-used experts; returns how many were dropped.
+    fn evict_oldest(&mut self, count: usize) -> usize {
+        let mut dropped = 0usize;
+        while dropped < count {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.remove(&old).is_some() {
+                dropped += 1;
+            }
+        }
+        dropped
     }
 
     fn insert(&mut self, key: (usize, usize), mlp: Mlp) {
@@ -343,6 +401,23 @@ pub struct HybridEngine {
     device_label: String,
     /// When true, `forward_hidden` prints per-layer prefill progress on stderr.
     report_prefill: bool,
+    /// Per-phase wall time of the current prefill (seconds).
+    prof: PrefillProfile,
+    /// Last host-memory pressure check (throttles `/proc/meminfo` reads).
+    last_mem_check: Instant,
+    /// `layers.pack` path, for re-pinning layers when memory frees up.
+    layers_pack_path: std::path::PathBuf,
+    /// Our `VmSwap` at the previous governor check (MiB).
+    prev_self_swap_mib: usize,
+    /// When RAM was last given back (growth and soft sheds pause after it).
+    last_shed: Option<Instant>,
+    /// MemAvailable just before, and MiB released by, the last shed.
+    last_shed_avail_mib: usize,
+    last_shed_freed_mib: usize,
+    /// Soft sheds stopped helping; cleared once the system is no longer short.
+    soft_shed_futile: bool,
+    /// Governor activity since the last bench report.
+    gov: GovernorStats,
     /// MoE expert MLP LRU (RAM); survives KV resets across chat turns.
     expert_cache: ExpertLru,
     /// Last-token Top-K ids per layer — speculative prefetch on the next decode step.
@@ -701,6 +776,7 @@ impl HybridEngine {
 
         Ok(Self {
             map,
+            layers_pack_path: packed.pack_path.clone(),
             packed_layers: packed.layers,
             device,
             embeddings,
@@ -728,6 +804,14 @@ impl HybridEngine {
             compute,
             device_label,
             report_prefill: false,
+            prof: PrefillProfile::default(),
+            last_mem_check: Instant::now(),
+            prev_self_swap_mib: 0,
+            last_shed: None,
+            last_shed_avail_mib: 0,
+            last_shed_freed_mib: 0,
+            soft_shed_futile: false,
+            gov: GovernorStats::default(),
             expert_cache: ExpertLru::new(expert_cache_cap),
             last_experts: vec![Vec::new(); n_layers],
         })
@@ -947,6 +1031,7 @@ impl HybridEngine {
             ),
         );
         self.report_prefill = true;
+        self.prof = PrefillProfile::default();
         let t_prefill = Instant::now();
         let input = Tensor::new(&tokens[reuse..], &self.device)?.unsqueeze(0)?;
         let prefill_logits = logits_to_vec(&prepare_logits(self.forward(&input, reuse)?)?)?;
@@ -964,6 +1049,11 @@ impl HybridEngine {
                  (budget {max_tokens} tokens; expert cache {fill}/{cap} prefill hits={pre_hits}/misses={pre_miss})",
                 prompt_tok as f64 / prefill_s.max(1e-6)
             ),
+        );
+        let p = self.prof;
+        eprintln!(
+            "[bench] prefill breakdown: attn {:.1}s (proj {:.1}s)  router+shared {:.1}s  expert load {:.1}s  expert compute {:.1}s  combine {:.1}s",
+            p.attn, p.attn_proj, p.router_shared, p.expert_load, p.expert_compute, p.combine
         );
         if cfg!(debug_assertions) && prefill_s > 30.0 {
             eprintln!(
@@ -1073,6 +1163,15 @@ impl HybridEngine {
                 "[bench] n-gram speculation accepted {accepted_total}/{drafted_total} drafted tokens"
             ));
         }
+        let g = self.gov;
+        if g.grow_steps + g.shed_events + g.layers_repinned + g.layers_unpinned > 0 {
+            let (fill, cap, _, _) = self.expert_cache.snapshot();
+            bench_lines.push(format!(
+                "[bench] memory governor: expert cache {fill}/{cap} (+{} grow steps, {} sheds), hot layers {} (+{} / -{})",
+                g.grow_steps, g.shed_events, self.hot_count, g.layers_repinned, g.layers_unpinned
+            ));
+            self.gov = GovernorStats::default();
+        }
         if let Some((submits, skips)) = self.compute.vulkan_stats() {
             bench_lines.push(format!(
                 "[bench] vulkan submits={submits} skips={skips} weight cache={} MiB",
@@ -1154,8 +1253,150 @@ impl HybridEngine {
         }
     }
 
+    /// Elastic RAM/swap use. When the host is calm, let the expert cache grow and
+    /// re-pin streamed layers (the kernel may page other apps' cold data out to
+    /// swap to make room). Under pressure — stalls, our own pages swapped, swap
+    /// down to its reserve, low MemAvailable — give RAM back: LRU experts first,
+    /// then (between forwards only, when `layers_movable`) the top hot layer.
+    fn govern_memory(&mut self, layers_movable: bool) {
+        if self.last_mem_check.elapsed() < MEM_CHECK_INTERVAL {
+            return;
+        }
+        self.last_mem_check = Instant::now();
+        let Some(signals) = crate::sysmem::read_signals() else {
+            return;
+        };
+        let action = crate::sysmem::decide(&signals, self.prev_self_swap_mib);
+        self.prev_self_swap_mib = signals.self_swap_mib;
+        let cooling = self
+            .last_shed
+            .map(|t| t.elapsed() < SHED_COOLDOWN)
+            .unwrap_or(false);
+        match action {
+            crate::sysmem::MemAction::Hold => {
+                self.soft_shed_futile = false;
+            }
+            crate::sysmem::MemAction::Grow => {
+                self.soft_shed_futile = false;
+                if !cooling {
+                    self.grow_elastic(layers_movable);
+                }
+            }
+            crate::sysmem::MemAction::Shed { mib, reason, soft } => {
+                if soft {
+                    if cooling || self.soft_shed_futile {
+                        return;
+                    }
+                    // Our previous shed did not raise MemAvailable by even a
+                    // quarter of what we freed: the shortage is held elsewhere
+                    // (typically other apps' pages in swap), so shrinking
+                    // further would only slow us down without helping them.
+                    let gained = signals.avail_mib.saturating_sub(self.last_shed_avail_mib);
+                    if self.last_shed.is_some()
+                        && self.last_shed_freed_mib > 0
+                        && gained < self.last_shed_freed_mib / 4
+                    {
+                        self.soft_shed_futile = true;
+                        eprintln!(
+                            "\nmemory: freeing {} MiB of cache raised MemAvailable by only {gained} MiB — keeping the rest (process RSS {} MiB)",
+                            self.last_shed_freed_mib, signals.self_rss_mib
+                        );
+                        return;
+                    }
+                }
+                self.last_shed = Some(Instant::now());
+                self.last_shed_avail_mib = signals.avail_mib;
+                self.last_shed_freed_mib =
+                    self.shed_elastic(mib, &reason, layers_movable, signals.self_rss_mib);
+            }
+        }
+    }
+
+    fn grow_elastic(&mut self, layers_movable: bool) {
+        // Layers first: a streamed layer costs a full read every forward.
+        if layers_movable && self.hot_count < self.packed_layers.len() {
+            if let Err(e) = self.repin_next_layer() {
+                eprintln!("\nmemory: re-pinning layer {} failed ({e})", self.hot_count);
+            }
+            return;
+        }
+        let Some(rt) = self.moe_runtime.as_ref() else {
+            return;
+        };
+        let max = rt.packed.experts.len();
+        let (fill, cap, _, _) = self.expert_cache.snapshot();
+        if fill >= cap && cap < max {
+            self.expert_cache.raise_capacity(CACHE_GROW_STEP, max);
+            self.gov.grow_steps += 1;
+        }
+    }
+
+    fn repin_next_layer(&mut self) -> Result<()> {
+        let i = self.hot_count;
+        let plan = self.packed_layers[i].clone();
+        let mut pack_file = File::open(&self.layers_pack_path)?;
+        let mut buf = vec![0u8; plan.read_len];
+        pack_file.seek(SeekFrom::Start(plan.read_offset))?;
+        let n = plan.payload_bytes.min(plan.read_len);
+        pack_file.read_exact(&mut buf[..n])?;
+        let layer = materialize_layer(&plan, &buf, &self.map, &self.device)?;
+        warm_layer_q4k(&self.compute, &layer);
+        self.resident[i] = Some(layer);
+        self.hot_count = i + 1;
+        self.gov.layers_repinned += 1;
+        Ok(())
+    }
+
+    /// Returns roughly how many MiB were released.
+    fn shed_elastic(
+        &mut self,
+        deficit_mib: usize,
+        reason: &str,
+        layers_movable: bool,
+        rss_mib: usize,
+    ) -> usize {
+        self.gov.shed_events += 1;
+        let mut remaining = deficit_mib.saturating_mul(1024 * 1024);
+        let (cache_before, _, _, _) = self.expert_cache.snapshot();
+        let expert_bytes = self
+            .moe_runtime
+            .as_ref()
+            .map(|m| m.packed.recommended_slot_bytes())
+            .unwrap_or(4 * 1024 * 1024)
+            .max(1);
+        let want = remaining.div_ceil(expert_bytes);
+        let dropped = self.expert_cache.evict_oldest(want);
+        self.expert_cache.cap_at_current();
+        let mut freed_bytes = dropped.saturating_mul(expert_bytes);
+        remaining = remaining.saturating_sub(freed_bytes);
+
+        let hot_before = self.hot_count;
+        if layers_movable {
+            while remaining > 0 && self.hot_count > 0 {
+                let top = self.hot_count - 1;
+                if let Some(slot) = self.resident.get_mut(top) {
+                    *slot = None;
+                }
+                let layer_bytes = self.packed_layers[top].read_len;
+                remaining = remaining.saturating_sub(layer_bytes);
+                freed_bytes = freed_bytes.saturating_add(layer_bytes);
+                self.hot_count = top;
+                self.gov.layers_unpinned += 1;
+            }
+        }
+        if dropped > 0 || self.hot_count != hot_before {
+            let (cache_after, _, _, _) = self.expert_cache.snapshot();
+            eprintln!(
+                "\nmemory: giving RAM back ({reason}) — expert cache {cache_before}→{cache_after}, hot layers {hot_before}→{}, process RSS {rss_mib} MiB",
+                self.hot_count
+            );
+        }
+        freed_bytes / (1024 * 1024)
+    }
+
     /// Hidden states after `output_norm`, shape `[B, T, C]`.
     fn forward_hidden(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
+        self.govern_memory(true);
         let mut xs = self.embeddings.forward(x)?;
         // Embeddings may be stored as F16 to save RAM; Candle rms_norm / most
         // matmuls expect F32 activations.
@@ -1178,6 +1419,7 @@ impl HybridEngine {
         }
 
         for i in 0..n {
+            self.govern_memory(false);
             if i < self.hot_count {
                 // Resident path — no I/O.
                 // Safety: temporarily take layer, run, put back.
@@ -1255,8 +1497,10 @@ impl HybridEngine {
         index_pos: usize,
     ) -> Result<Tensor> {
         let residual = xs;
+        let t_attn = Instant::now();
         let x = layer.attn_norm.forward(xs)?;
         let attn = self.forward_attn(layer_idx, layer, &x, index_pos)?;
+        self.prof.attn += t_attn.elapsed().as_secs_f64();
         let attn = match &layer.post_attention_norm {
             Some(n) => n.forward(&attn)?,
             None => attn,
@@ -1356,6 +1600,7 @@ impl HybridEngine {
         };
 
         // Shared gate/up on GPU overlapped with router CPU (Phase 14.2).
+        let t_router = Instant::now();
         let cur_mlp = ffn_norm.forward(attn_out)?;
         let mut cur_moe = match &pre_ffw_norm_2 {
             Some(n) => n.forward(attn_out)?,
@@ -1429,6 +1674,7 @@ impl HybridEngine {
             candle_nn::ops::silu(&shared_pair[0])?
         };
         let shared_mid = (shared_lhs * &shared_pair[1])?;
+        self.prof.router_shared += t_router.elapsed().as_secs_f64();
 
         let xs_flat = cur_moe.reshape(((), hidden_dim))?;
         let mut ys = xs_flat.zeros_like()?;
@@ -1438,34 +1684,59 @@ impl HybridEngine {
             .filter_map(|(i, v)| if v.is_empty() { None } else { Some(i) })
             .collect();
 
-        let jobs = self.collect_moe_jobs(
-            layer_idx,
-            &active,
-            &top_x,
-            &selected_rws,
-            &xs_flat,
-            use_gelu,
-        )?;
-
-        // Parallel critical path: shared Q8_0 down ∥ Top-K expert gate/up+downs.
-        // When Q8_0 fused microbench won, experts warm+GPU downs inside try_moe_jobs_fused_gpu.
         let down_w = shared.down.clone();
-        if self.compute.gpu_q8_0_fused_worthwhile() && jobs.len() >= 4 {
-            self.compute.warm_quant(&down_w, true);
-            for (_, mlp, _, _, _) in &jobs {
-                self.compute.warm_quant(&mlp.down, false);
+        let (mut cur_mlp, jobs, outs) = if self.compute.gpu_q8_0_fused_worthwhile()
+            || self.moe_runtime.is_none()
+            || seq_len < PIPELINE_MIN_TOKENS
+        {
+            let t_load = Instant::now();
+            let jobs = self.collect_moe_jobs(
+                layer_idx,
+                &active,
+                &top_x,
+                &selected_rws,
+                &xs_flat,
+                use_gelu,
+            )?;
+            self.prof.expert_load += t_load.elapsed().as_secs_f64();
+            let t_compute = Instant::now();
+
+            // Parallel critical path: shared Q8_0 down ∥ Top-K expert gate/up+downs.
+            // When Q8_0 fused microbench won, experts warm+GPU downs inside try_moe_jobs_fused_gpu.
+            if self.compute.gpu_q8_0_fused_worthwhile() && jobs.len() >= 4 {
+                self.compute.warm_quant(&down_w, true);
+                for (_, mlp, _, _, _) in &jobs {
+                    self.compute.warm_quant(&mlp.down, false);
+                }
             }
-        }
-        let (mut cur_mlp, outs) = std::thread::scope(|scope| -> Result<(Tensor, Vec<Tensor>)> {
-            let shared_join = scope.spawn(|| -> Result<Tensor> {
-                Ok(down_w.forward(&shared_mid)?)
-            });
-            let expert_outs = run_moe_jobs_parallel(&self.compute, &jobs)?;
-            let shared_out = shared_join
-                .join()
-                .map_err(|_| AppError::msg("shared expert down panicked"))??;
-            Ok((shared_out, expert_outs))
-        })?;
+            let (shared_out, outs) =
+                std::thread::scope(|scope| -> Result<(Tensor, Vec<Tensor>)> {
+                    let shared_join = scope.spawn(|| -> Result<Tensor> {
+                        self.compute.qmatmul(&down_w, &shared_mid)
+                    });
+                    let expert_outs = run_moe_jobs_parallel(&self.compute, &jobs)?;
+                    let shared_out = shared_join
+                        .join()
+                        .map_err(|_| AppError::msg("shared expert down panicked"))??;
+                    Ok((shared_out, expert_outs))
+                })?;
+            self.prof.expert_compute += t_compute.elapsed().as_secs_f64();
+            (shared_out, jobs, outs)
+        } else {
+            let t_compute = Instant::now();
+            let shared_out = self.compute.qmatmul(&down_w, &shared_mid)?;
+            self.prof.expert_compute += t_compute.elapsed().as_secs_f64();
+            let (jobs, outs) = self.run_moe_pipelined(
+                layer_idx,
+                &active,
+                &top_x,
+                &selected_rws,
+                &xs_flat,
+                use_gelu,
+            )?;
+            (shared_out, jobs, outs)
+        };
+        let t_combine = Instant::now();
         if let Some(n) = &post_ffw_norm_1 {
             cur_mlp = n.forward(&cur_mlp)?;
         }
@@ -1488,8 +1759,9 @@ impl HybridEngine {
         if let Some(n) = &post_ffw_norm_2 {
             cur_moe = n.forward(&cur_moe)?;
         }
-
-        Ok((cur_mlp + cur_moe)?)
+        let out = (cur_mlp + cur_moe)?;
+        self.prof.combine += t_combine.elapsed().as_secs_f64();
+        Ok(out)
     }
 
     /// Gating → Top-K → expert DMA from `experts.pack` → weighted combine.
@@ -1565,6 +1837,167 @@ impl HybridEngine {
         }
 
         Ok(ys.reshape((b_size, seq_len, hidden_dim))?)
+    }
+
+    /// Top-K expert MLPs with NVMe reads overlapped by compute: while one batch of
+    /// missing experts is DMA'd, the experts already in RAM (cache hits, then the
+    /// previous batch) run on the CPU. Returns jobs and outputs in matching order.
+    fn run_moe_pipelined(
+        &mut self,
+        layer_idx: usize,
+        active: &[usize],
+        top_x: &[Vec<u32>],
+        selected_rws: &[Vec<f32>],
+        xs_flat: &Tensor,
+        use_gelu: bool,
+    ) -> Result<(Vec<MoeJob>, Vec<Tensor>)> {
+        let t_start = Instant::now();
+        let mut io_wait = 0f64;
+        let mut ready: Vec<MoeJob> = Vec::new();
+        let mut misses: Vec<usize> = Vec::new();
+        for &expert_id in active {
+            if top_x[expert_id].is_empty() {
+                continue;
+            }
+            if self.expert_cache.contains((layer_idx, expert_id)) {
+                if let Some(mlp) = self.expert_cache.get((layer_idx, expert_id)) {
+                    mlp.warm_expert_gpu(&self.compute);
+                    ready.push(make_moe_job(
+                        expert_id,
+                        mlp,
+                        top_x,
+                        selected_rws,
+                        xs_flat,
+                        &self.device,
+                    )?);
+                    continue;
+                }
+            }
+            misses.push(expert_id);
+        }
+
+        let mut jobs: Vec<MoeJob> = Vec::with_capacity(active.len());
+        let mut outs: Vec<Tensor> = Vec::with_capacity(active.len());
+        if !misses.is_empty() {
+            self.wait_expert_dma()?;
+            let per_batch = {
+                let rt = self
+                    .moe_runtime
+                    .as_ref()
+                    .ok_or_else(|| AppError::msg("MoE runtime missing"))?;
+                rt.ring.len().min(rt.reader.batch_capacity()).max(1)
+            };
+            let mut plans = Vec::with_capacity(misses.len());
+            {
+                let rt = self
+                    .moe_runtime
+                    .as_ref()
+                    .ok_or_else(|| AppError::msg("MoE runtime missing"))?;
+                for &eid in &misses {
+                    let plan = rt.packed.plan(layer_idx, eid).ok_or_else(|| {
+                        AppError::msg(format!("missing expert plan layer={layer_idx} expert={eid}"))
+                    })?;
+                    plans.push(plan.clone());
+                }
+            }
+
+            // Reader thread: batched DMA → materialize → channel. The compute side
+            // runs cache hits first, then whatever has arrived, so cores stay busy.
+            let compute = &self.compute;
+            let device = &self.device;
+            let rt = self
+                .moe_runtime
+                .as_mut()
+                .ok_or_else(|| AppError::msg("MoE runtime missing"))?;
+            let (tx, rx) = std::sync::mpsc::channel::<Result<(usize, usize, Mlp)>>();
+            let mut loaded: Vec<(usize, usize, Mlp)> = Vec::with_capacity(misses.len());
+            let scope_res = std::thread::scope(|scope| -> Result<()> {
+                let MoeRuntime { ring, reader, .. } = &mut *rt;
+                let plans_ref = &plans;
+                let misses_ref = &misses;
+                scope.spawn(move || {
+                    for (chunk_idx, chunk) in misses_ref.chunks(per_batch).enumerate() {
+                        let base = chunk_idx * per_batch;
+                        let chunk_plans = &plans_ref[base..base + chunk.len()];
+                        let reqs: Vec<_> = ring
+                            .slots_mut()
+                            .iter_mut()
+                            .zip(chunk_plans.iter())
+                            .map(|(buf, p)| (buf, p.read_offset, p.read_len))
+                            .collect();
+                        if let Err(e) = reader.read_batch(reqs) {
+                            let _ = tx.send(Err(e.into()));
+                            return;
+                        }
+                        for (slot, (&eid, plan)) in chunk.iter().zip(chunk_plans).enumerate() {
+                            let built = ring.get(slot).map_err(AppError::from).and_then(|buf| {
+                                materialize_expert_mlp(plan, buf.as_slice(), device, use_gelu)
+                            });
+                            let msg = built.map(|mlp| (eid, plan.read_len, mlp));
+                            let failed = msg.is_err();
+                            if tx.send(msg).is_err() || failed {
+                                return;
+                            }
+                        }
+                    }
+                });
+
+                let mut pending = std::mem::take(&mut ready);
+                let mut received = 0usize;
+                loop {
+                    if !pending.is_empty() {
+                        let batch_outs = run_moe_jobs_parallel(compute, &pending)?;
+                        outs.extend(batch_outs);
+                        jobs.extend(std::mem::take(&mut pending));
+                    }
+                    if received == misses.len() {
+                        break;
+                    }
+                    let t_wait = Instant::now();
+                    let first = rx
+                        .recv()
+                        .map_err(|_| AppError::msg("expert reader stopped early"))??;
+                    io_wait += t_wait.elapsed().as_secs_f64();
+                    let mut arrived = vec![first];
+                    while let Ok(next) = rx.try_recv() {
+                        arrived.push(next?);
+                    }
+                    for (eid, read_len, mlp) in arrived {
+                        received += 1;
+                        pending.push(make_moe_job(
+                            eid,
+                            mlp.clone_handles(),
+                            top_x,
+                            selected_rws,
+                            xs_flat,
+                            device,
+                        )?);
+                        loaded.push((eid, read_len, mlp));
+                    }
+                }
+                Ok(())
+            });
+            scope_res?;
+
+            let last_chunk_start = ((misses.len() - 1) / per_batch) * per_batch;
+            for (slot, &eid) in misses[last_chunk_start..].iter().enumerate() {
+                if let Some(entry) = rt.slot_expert.get_mut(slot) {
+                    *entry = Some((layer_idx, eid));
+                }
+            }
+            for (eid, read_len, mlp) in loaded {
+                mlp.warm_expert_gpu(&self.compute);
+                self.cache_expert((layer_idx, eid), &mlp, read_len);
+                self.expert_cache.misses = self.expert_cache.misses.saturating_add(1);
+            }
+        }
+        outs.extend(run_moe_jobs_parallel(&self.compute, &ready)?);
+        jobs.extend(ready);
+
+        let total = t_start.elapsed().as_secs_f64();
+        self.prof.expert_load += io_wait;
+        self.prof.expert_compute += (total - io_wait).max(0.0);
+        Ok((jobs, outs))
     }
 
     /// Read every non-cached expert of `active` with batched (concurrent) DMA and
@@ -1779,10 +2212,16 @@ impl HybridEngine {
             .as_ref()
             .ok_or_else(|| AppError::msg("MoE runtime missing"))?;
         let dma = rt.ring.get(slot)?.as_slice();
-        let expert_mib = plan.read_len / (1024 * 1024) + 1;
         let mlp = materialize_expert_mlp(plan, dma, &self.device, use_gelu)?;
         // MUL_MAT_ID-style: keep Top-K expert weights in VRAM (unpinned LRU).
         mlp.warm_expert_gpu(&self.compute);
+        self.cache_expert(key, &mlp, plan.read_len);
+        Ok(mlp)
+    }
+
+    /// Insert a freshly loaded expert into the RAM LRU unless host memory is low.
+    fn cache_expert(&mut self, key: (usize, usize), mlp: &Mlp, read_len: usize) {
+        let expert_mib = read_len / (1024 * 1024) + 1;
         if self.expert_cache.will_grow() {
             // Memory pressure is often transient: skip growing now, retry on the next miss.
             if let Some(reason) = crate::sysmem::exhaustion_reason(expert_mib) {
@@ -1793,11 +2232,10 @@ impl HybridEngine {
                         "\nmemory: host RAM is nearly exhausted ({reason}) — expert cache paused at {fill}, resumes when memory frees up"
                     );
                 }
-                return Ok(mlp);
+                return;
             }
         }
         self.expert_cache.insert(key, mlp.clone_handles());
-        Ok(mlp)
     }
 
     fn forward_attn(
@@ -1814,6 +2252,7 @@ impl HybridEngine {
         let sliding = self.map.layer_sliding(layer_idx);
         let window = self.map.sliding_window.unwrap_or(0);
 
+        let t_proj = Instant::now();
         let (q, k, v) = {
             let lora = self.lora.get(layer_idx);
             match &layer.wv {
@@ -1866,6 +2305,7 @@ impl HybridEngine {
             }
         };
 
+        self.prof.attn_proj += t_proj.elapsed().as_secs_f64();
         let mut q = q
             .reshape((b_sz, seq_len, n_head, head_dim))?
             .transpose(1, 2)?
@@ -1984,7 +2424,10 @@ impl HybridEngine {
             .transpose(1, 2)?
             .reshape(&[b_sz, seq_len, n_head * head_dim])?;
         let lora = self.lora.get(layer_idx);
-        qmm(&self.compute, &layer.wo, lora.and_then(|l| l.o.as_ref()), &y)
+        let t_o = Instant::now();
+        let out = qmm(&self.compute, &layer.wo, lora.and_then(|l| l.o.as_ref()), &y)?;
+        self.prof.attn_proj += t_o.elapsed().as_secs_f64();
+        Ok(out)
     }
 
     /// Causal (+ optional sliding-window) mask of shape `(t, query_offset + t)`.
@@ -2102,6 +2545,23 @@ fn warm_layer_q4k(compute: &ComputeContext, layer: &LayerLive) {
             }
         }
     }
+}
+
+/// `(expert_id, mlp, row index, routing weights, gathered activation rows)`.
+type MoeJob = (usize, Mlp, Tensor, Vec<f32>, Tensor);
+
+fn make_moe_job(
+    expert_id: usize,
+    mlp: Mlp,
+    top_x: &[Vec<u32>],
+    selected_rws: &[Vec<f32>],
+    xs_flat: &Tensor,
+    device: &Device,
+) -> Result<MoeJob> {
+    let row_ids = &top_x[expert_id];
+    let index = Tensor::new(row_ids.as_slice(), device)?;
+    let indexed = xs_flat.index_select(&index, 0)?;
+    Ok((expert_id, mlp, index, selected_rws[expert_id].clone(), indexed))
 }
 
 fn run_moe_jobs_parallel(
@@ -2620,6 +3080,33 @@ fn emit_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tiny_mlp() -> Mlp {
+        let dev = Device::Cpu;
+        let w = Tensor::zeros((4, 4), DType::F32, &dev).unwrap();
+        Mlp {
+            gate: QMatMul::Tensor(w.clone()),
+            up: QMatMul::Tensor(w.clone()),
+            down: QMatMul::Tensor(w),
+            use_gelu: false,
+        }
+    }
+
+    #[test]
+    fn expert_lru_evicts_least_recently_used_first() {
+        let mut lru = ExpertLru::new(8);
+        for e in 0..4 {
+            lru.insert((0, e), tiny_mlp());
+        }
+        assert!(lru.get((0, 0)).is_some());
+        assert_eq!(lru.evict_oldest(2), 2);
+        assert!(!lru.contains((0, 1)));
+        assert!(!lru.contains((0, 2)));
+        assert!(lru.contains((0, 0)));
+        assert!(lru.contains((0, 3)));
+        assert_eq!(lru.evict_oldest(10), 2);
+        assert_eq!(lru.snapshot().0, 0);
+    }
 
     #[test]
     fn prefill_mask_matches_square_causal() {

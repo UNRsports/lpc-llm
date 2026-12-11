@@ -1,6 +1,7 @@
 //! Phase 9 — compute backend selection and Vulkan QMatMul offload.
 
 mod resolve;
+mod tiled;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 
@@ -14,7 +15,7 @@ pub use vulkan::DeviceAct;
 use std::sync::Arc;
 
 use candle_core::quantized::QMatMul;
-use candle_core::{Device, Module, Tensor};
+use candle_core::{Device, Tensor};
 
 use crate::config::ComputeDevicePref;
 use crate::error::Result;
@@ -163,12 +164,15 @@ impl ComputeContext {
                 }
             }
         }
-        if ws.len() >= 2 {
+        // Multi-row inputs already spread each matmul over the rayon pool; extra
+        // per-weight threads would only oversubscribe the cores.
+        let rows = x.elem_count() / x.dims().last().copied().unwrap_or(1).max(1);
+        if ws.len() >= 2 && rows < tiled::MIN_TILED_ROWS {
             return parallel_qmatmul(ws, x);
         }
         let mut out = Vec::with_capacity(ws.len());
         for w in ws {
-            out.push(w.forward(x)?);
+            out.push(tiled::qmatmul_cpu(w, x)?);
         }
         Ok(out)
     }
@@ -194,7 +198,7 @@ impl ComputeContext {
         }
         let mut out = Vec::with_capacity(pairs.len());
         for &(w, x) in pairs {
-            out.push(w.forward(x)?);
+            out.push(tiled::qmatmul_cpu(w, x)?);
         }
         Ok(out)
     }
@@ -401,9 +405,7 @@ fn parallel_qmatmul(ws: &[&QMatMul], x: &Tensor) -> Result<Vec<Tensor>> {
         let mut joins = Vec::with_capacity(ws.len());
         for w in ws {
             let w: &QMatMul = *w;
-            joins.push(scope.spawn(move || -> Result<Tensor> {
-                Ok(w.forward(x)?)
-            }));
+            joins.push(scope.spawn(move || -> Result<Tensor> { tiled::qmatmul_cpu(w, x) }));
         }
         let mut out = Vec::with_capacity(joins.len());
         for join in joins {

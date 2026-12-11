@@ -1248,6 +1248,7 @@ dependencies = [
  "memmap2",
  "naga",
  "rand",
+ "rayon",
  "rustyline",
  "serde",
  "serde_json",

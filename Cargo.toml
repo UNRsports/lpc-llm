@@ -18,6 +18,7 @@ cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 candle-core = "0.9"
 candle-nn = "0.9"
 candle-transformers = "0.9"
+rayon = "1.12"
 # Tokenizers without oniguruma/C++ (fancy-regex backend)
 tokenizers = { version = "0.21", default-features = false, features = ["unstable_wasm"] }
 
